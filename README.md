@@ -1,0 +1,155 @@
+# portex
+
+Header only C++17 library for running the same mesh and array code on CPUs
+(serial or OpenMP) and on NVIDIA (CUDA) or AMD (HIP) GPUs, with MPI support
+for hybrid nodes and a bridge to [MOAB](https://sigma.mcs.anl.gov/moab-library/).
+Load on the host, compute on the device, synchronize only what changed, write
+from the host.
+
+```cpp
+#include <portex/portex.hpp>
+using namespace portex;
+
+auto host = make_host_executor(/*openmp=*/true, /*pinned=*/gpu_device_count() > 0);
+auto dev  = make_default_device_executor();      // GPU if present, else host
+auto mesh = io::read_text("mesh.txt", host, dev); // loaded on the host
+mesh.sync_device();                              // copies arrays marked modified
+
+auto& r = mesh.add_field("radius", EntityKind::Vertex);
+r.data.sync_device();
+algo::vertex_radius(mesh, r.data.device_view().vec()); // kernel on dev
+r.data.modify_device();
+
+const auto rv = r.data.device_view().vec();
+double sum = parallel_reduce_sum<double>(*dev, rv.size(),
+    PORTEX_LAMBDA(index_t i, double& acc) { acc += rv[i]; });
+
+// Positions are rows of an nv x 3 matrix; kernels never see the layout.
+const auto m = mesh.device_view();
+parallel_for(*dev, m.nv, PORTEX_LAMBDA(index_t v) {
+  Vec3<double> p = m.point(v);
+  m.set_point(v, p + Vec3<double>{0, 0, 1e-3 * p.x});
+});
+mesh.coords().modify_device();
+
+io::write_vtu(mesh, "out.vtu");                  // syncs to host itself
+```
+
+## Dense matrices and layouts
+
+Coordinates and every multi component field are dense `entities x ncomp`
+matrices (`DualMatrix`). Each memory space picks its storage order:
+
+| Layout | Element (i, j) | Coordinates stored as | Default for |
+|---|---|---|---|
+| `LayoutRight` (row major) | `i * cols + j` | `x0 y0 z0 x1 y1 z1 ...` (interleaved) | host copy, always (MOAB, VTK, files) |
+| `LayoutLeft` (column major) | `j * rows + i` | `x0 x1 ... y0 y1 ... z0 z1 ...` (strided) | device copy in CUDA/HIP builds |
+
+The device layout is a template argument, `Mesh<Real, Index, DeviceLayout>`,
+so it can be chosen per application and benchmarked. Kernels index through
+`MatrixView::operator()(i, j)`, `MeshView::point(v)` or `coord(v, d)` and
+compile for either layout. When host and device layouts differ, `sync_*`
+transposes through a host staging buffer; when they agree and the device is
+host memory, both sides share one buffer.
+
+## MOAB to GPU
+
+```cpp
+moab::Core mb;  mb.load_file("mesh.h5m");
+auto b = portex::moab_bridge::import(mb, 0, /*dim=*/2, host, dev);  // b.verts, b.elems: MOAB order
+b.mesh.build_vertex_to_element();
+b.mesh.sync_device();
+portex::algo::build_element_neighbors(b.mesh);        // facet adjacency, built on the device
+auto box = portex::algo::bounding_box(b.mesh);        // device reduction
+// ... more kernels, fields ...
+portex::moab_bridge::export_field(mb, b, "my_field"); // back into a MOAB tag
+```
+
+Device traversal and queries (`mesh/algorithms.hpp`): element to vertex,
+vertex to element and element to element (across edges in 2D, faces in 3D)
+adjacency, valence, centroids, element measure (length, polygon area, tet and
+hex volume), bounding box, nearest vertex to query points, plus
+`transform_reduce` with `Sum`, `Min`, `Max` or any associative operation.
+`examples/moab_gpu_query` runs all of these on any mesh MOAB can read and
+writes the results back as tags.
+
+## Build
+
+```bash
+cmake -S . -B build -DPORTEX_DEVICE=CUDA -DCMAKE_CUDA_ARCHITECTURES=80 \
+      -DPORTEX_ENABLE_MPI=ON -DPORTEX_ENABLE_MOAB=ON -DMOAB_DIR=$MOAB_ROOT/lib/cmake/MOAB
+cmake --build build -j && (cd build && ctest --output-on-failure)
+cmake --install build --prefix $HOME/opt/portex
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `PORTEX_DEVICE` | `NONE` | `NONE`, `CUDA` or `HIP` (one per build) |
+| `PORTEX_ENABLE_OPENMP` | `ON` | OpenMP host executors |
+| `PORTEX_ENABLE_MPI` | `OFF` | device binding and halo exchange (`portex/mpi.hpp`) |
+| `PORTEX_ENABLE_MOAB` | `OFF` | MOAB bridge, test and example (`portex/moab/adapter.hpp`) |
+| `PORTEX_BOUNDS_CHECK` | `OFF` | bounds checks in `View` and `MatrixView` |
+| `PORTEX_TEST_MAX_RANKS` | `4` | MPI tests run on 1..N ranks |
+| `PORTEX_VTK_PYTHON` | empty | Python with `vtk` to validate written `.vtu` files |
+
+With MOAB, use the MPI that MOAB was built with. A conda-forge MOAB
+(`moab=5.5.1=mpi_mpich*`) works out of the box; see `.github/workflows/moab.yml`.
+
+Use from another project:
+
+```cmake
+find_package(portex 0.3 REQUIRED)
+add_executable(app app.cpp)
+portex_device_sources(app.cpp)        # compile as CUDA/HIP when enabled
+target_link_libraries(app PRIVATE portex::portex)
+```
+
+Runtime: `PORTEX_GPU_AWARE_MPI=1` passes device pointers directly to MPI;
+otherwise halos are staged through pinned host memory.
+
+## Repository layout
+
+```
+include/portex/
+  config.hpp error.hpp gpu_runtime.hpp   backend selection, CUDA/HIP aliasing
+  executor.hpp                           Host, Device, EmulatedDevice executors; copy_bytes
+  array.hpp dual_array.hpp               Array, View, DualArray (dirty flags)
+  layout.hpp dual_matrix.hpp             LayoutRight/LayoutLeft, MatrixView, DualMatrix
+  parallel.hpp                           parallel_for, parallel_reduce_sum, transform_reduce, fill
+  vec3.hpp                               Vec3<Real> (+, -, *, dot, cross, norm)
+  mesh/mesh.hpp                          coordinate matrix, CSR connectivity, adjacency, fields
+  mesh/algorithms.hpp                    traversal and queries on the device
+  mesh/generators.hpp                    strip partitioned structured meshes
+  mesh/io.hpp                            text (lossless), legacy reader, VTU/PVTU
+  mpi.hpp                                device binding, HaloExchange (any layout)
+  moab/adapter.hpp                       MOAB import/export of meshes, coordinates, tags
+tests/      core, mesh, MPI halo (1..4 ranks), MOAB comparison, VTU check with VTK
+examples/   mesh_roundtrip, mpi_smoothing, moab_gpu_query
+scripts/    generate_mesh.py (tri, quad, hexagon tilings; portex text or legacy VTK)
+```
+
+`DESIGN.md` covers the synchronization contract, lambda capture rules and
+scaling limits; `REVIEW.md` lists what was wrong with the first prototype.
+
+## Verification status
+
+Nothing here has run on a GPU yet.
+
+| Item | Status | Evidence |
+|---|---|---|
+| Host backends (Serial, OpenMP) | verified | CTest, GCC 13 and Clang 18, `-Wall -Wextra -Wpedantic -Werror` |
+| Host/device sync logic | verified | emulated device with poisoned memory over every executor pair |
+| Both device layouts | verified | every mesh, halo and MOAB test runs with `LayoutRight` and `LayoutLeft` |
+| Memory safety | verified | ASan + UBSan + bounds checks clean; LeakSanitizer clean on host tests |
+| MPI halo exchange | verified | MPICH, 1 to 4 ranks; double, float, int64; 1 to 3 components; both layouts |
+| Partition independence | verified | 12 smoothing iterations on P ranks equal 1 rank (max diff 0) |
+| MOAB bridge | verified | MOAB 5.5.1 (conda-forge): centroids, valence, facet neighbors, measures, bounding box, nearest vertex all equal MOAB's answers; tags and coordinates round trip; `.h5m` file round trip |
+| VTU/PVTU output | verified | parsed by VTK's XML readers (counts, cell types, fields, every point coordinate) |
+| Test sensitivity | verified | 16 planted bugs (8 general, 4 coordinate layout, 4 MOAB/layout), each caught |
+| Downstream `find_package` | verified | installed package consumed by a separate project |
+| CUDA backend compiles | verified, compile only | Clang 18 as CUDA compiler, sm_70/80/90 through ptxas; binaries pass host/emulated tests |
+| nvcc build | see CI | `moab.yml` builds everything with nvcc (no GPU on hosted runners) |
+| CUDA kernels execute correctly | **not verified** | needs a GPU: `gpu` job in `moab.yml` (self hosted runner) |
+| HIP backend | **not verified** | no ROCm toolchain available |
+| CUDA + OpenMP with Clang as CUDA compiler | **not verified** | needs LLVM's OpenMP runtime; nvcc uses `-Xcompiler` |
+| GPU aware MPI path | **not verified** | requires a GPU and a CUDA/ROCm aware MPI |
