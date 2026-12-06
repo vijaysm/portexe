@@ -1,0 +1,52 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc-openmp-mpi
+            cmake: -DPORTEX_ENABLE_MPI=ON -DPORTEX_WARNINGS_AS_ERRORS=ON
+            vtk: true
+          - name: gcc-serial
+            cmake: -DPORTEX_ENABLE_OPENMP=OFF -DPORTEX_WARNINGS_AS_ERRORS=ON
+          - name: clang-mpi
+            cmake: -DCMAKE_CXX_COMPILER=clang++ -DPORTEX_ENABLE_OPENMP=OFF -DPORTEX_ENABLE_MPI=ON -DPORTEX_WARNINGS_AS_ERRORS=ON
+          - name: asan-ubsan
+            cmake: >-
+              -DPORTEX_ENABLE_MPI=ON -DPORTEX_BOUNDS_CHECK=ON -DCMAKE_BUILD_TYPE=Debug
+              "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libopenmpi-dev openmpi-bin
+      - uses: actions/setup-python@v5
+        if: matrix.vtk
+        with:
+          python-version: "3.12"
+      - name: VTK for validating written .vtu files
+        if: matrix.vtk
+        run: python -m pip install vtk && echo "VTK_PY=-DPORTEX_VTK_PYTHON=$(which python)" >> $GITHUB_ENV
+      - run: cmake -S . -B build ${{ matrix.cmake }} ${{ env.VTK_PY }} -DPORTEX_TEST_MAX_RANKS=2
+      - run: cmake --build build -j 4
+      - run: cd build && ASAN_OPTIONS=detect_leaks=0 OMPI_MCA_rmaps_base_oversubscribe=1 ctest --output-on-failure
+
+  # nvcc build of every test and example, OpenMP on (nvcc + GCC host
+  # compiler). Hosted runners have no GPU, so tests run the host and
+  # emulated device paths; the GPU job lives in moab.yml.
+  cuda-nvcc:
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.6.3-devel-ubuntu24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update && apt-get install -y --no-install-recommends cmake g++
+      - run: cmake -S . -B build -DPORTEX_DEVICE=CUDA -DCMAKE_CUDA_ARCHITECTURES="70;80;90" -DPORTEX_ENABLE_OPENMP=ON -DPORTEX_BOUNDS_CHECK=ON
+      - run: cmake --build build -j 4
+      - run: cd build && ctest --output-on-failure
