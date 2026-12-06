@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// MPI helpers for hybrid runs (requires PORTEX_ENABLE_MPI):
+//
+//  * node_info / make_rank_device_executor: bind each rank to a GPU using its
+//    node local rank (MPI_Comm_split_type). If the launcher already restricts
+//    visibility per rank (e.g. srun --gpus-per-task, CUDA_VISIBLE_DEVICES or
+//    ROCR_VISIBLE_DEVICES), each rank sees one device and gets device 0.
+//    Falls back to a host executor when no GPU is visible.
+//
+//  * HaloExchange: owner -> ghost update of DualArray data that lives on the
+//    device. Pack and unpack run as kernels; the MPI transfer uses device
+//    pointers when GPU aware MPI is enabled, otherwise it is staged through
+//    pinned host buffers. GPU awareness is opt in (environment variable
+//    PORTEX_GPU_AWARE_MPI=1 or the constructor flag) because passing device
+//    pointers to an MPI without GPU support crashes rather than failing
+//    cleanly.
+#pragma once
+
+#if !defined(PORTEX_ENABLE_MPI)
+#error "portex/mpi.hpp requires PORTEX_ENABLE_MPI (configure with -DPORTEX_ENABLE_MPI=ON)"
+#endif
+
+#include <mpi.h>
+
+#include <algorithm>
+#include <climits>
+#include <cstdlib>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "dual_array.hpp"
+#include "dual_matrix.hpp"
+#include "layout.hpp"
+#include "parallel.hpp"
+
+namespace portex {
+namespace mpi {
+
+inline void check(int err, const char* expr, const char* file, int line) {
+  if (err != MPI_SUCCESS) {
+    char msg[MPI_MAX_ERROR_STRING];
+    int len = 0;
+    MPI_Error_string(err, msg, &len);
+    ::portex::detail::raise(file, line, std::string(expr) + " failed: " + std::string(msg, len));
+  }
+}
+#define PORTEX_MPI_CHECK(expr) ::portex::mpi::check((expr), #expr, __FILE__, __LINE__)
+
+struct NodeInfo {
+  int local_rank = 0;
+  int local_size = 1;
+};
+
+inline NodeInfo node_info(MPI_Comm comm) {
+  int rank = 0;
+  PORTEX_MPI_CHECK(MPI_Comm_rank(comm, &rank));
+  MPI_Comm node;
+  PORTEX_MPI_CHECK(MPI_Comm_split_type(comm, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, &node));
+  NodeInfo info;
+  PORTEX_MPI_CHECK(MPI_Comm_rank(node, &info.local_rank));
+  PORTEX_MPI_CHECK(MPI_Comm_size(node, &info.local_size));
+  PORTEX_MPI_CHECK(MPI_Comm_free(&node));
+  return info;
+}
+
+inline std::shared_ptr<Executor> make_rank_device_executor(MPI_Comm comm) {
+  const int ndev = gpu_device_count();
+  if (ndev == 0) return make_host_executor();
+  return make_gpu_executor(node_info(comm).local_rank % ndev);
+}
+
+inline bool gpu_aware_from_env() {
+  const char* v = std::getenv("PORTEX_GPU_AWARE_MPI");
+  return v != nullptr && (std::string(v) == "1" || std::string(v) == "ON" || std::string(v) == "on");
+}
+
+// Communication plan for one entity type. Index lists are local entity ids.
+//   send side: for neighbor send_ranks[p], entities send_idx[send_off[p] .. send_off[p+1])
+//   recv side: for neighbor recv_ranks[p], entities recv_idx[recv_off[p] .. recv_off[p+1])
+// The k-th sent entity to rank q must correspond to the k-th received entity
+// on q from this rank; from_owners() guarantees this.
+template <class Index = std::int32_t>
+class HaloExchange {
+ public:
+  HaloExchange(MPI_Comm comm, std::shared_ptr<Executor> host, std::shared_ptr<Executor> device,
+               std::vector<int> send_ranks, const std::vector<Index>& send_off,
+               const std::vector<Index>& send_idx, std::vector<int> recv_ranks,
+               const std::vector<Index>& recv_off, const std::vector<Index>& recv_idx,
+               bool gpu_aware = gpu_aware_from_env())
+      : comm_(comm),
+        host_(std::move(host)),
+        dev_(std::move(device)),
+        send_ranks_(std::move(send_ranks)),
+        recv_ranks_(std::move(recv_ranks)),
+        send_off_(send_off),
+        recv_off_(recv_off),
+        gpu_aware_(gpu_aware) {
+    PORTEX_REQUIRE(send_off_.size() == send_ranks_.size() + 1, "send offsets size");
+    PORTEX_REQUIRE(recv_off_.size() == recv_ranks_.size() + 1, "recv offsets size");
+    PORTEX_REQUIRE(static_cast<std::size_t>(send_off_.back()) == send_idx.size(), "send offsets end");
+    PORTEX_REQUIRE(static_cast<std::size_t>(recv_off_.back()) == recv_idx.size(), "recv offsets end");
+    send_idx_ = upload(send_idx);
+    recv_idx_ = upload(recv_idx);
+    // Pinned staging buffers only make sense with a real GPU backend.
+    stage_exec_ = dev_->is_gpu() ? make_host_executor(false, true) : host_;
+  }
+
+  // Builds the plan from per entity owner ranks and global ids (host data).
+  // Every rank sends its ghost global ids to their owners (MPI_Alltoall of
+  // counts + MPI_Alltoallv of ids); owners map ids to local indices.
+  // Collective over comm.
+  static HaloExchange from_owners(MPI_Comm comm, std::shared_ptr<Executor> host,
+                                  std::shared_ptr<Executor> device, View<const std::int32_t> owner,
+                                  View<const std::int64_t> gid, bool gpu_aware = gpu_aware_from_env()) {
+    int rank = 0, size = 1;
+    PORTEX_MPI_CHECK(MPI_Comm_rank(comm, &rank));
+    PORTEX_MPI_CHECK(MPI_Comm_size(comm, &size));
+    PORTEX_REQUIRE(owner.size() == gid.size(), "owner/gid size mismatch");
+    const index_t n = owner.size();
+
+    std::map<int, std::vector<Index>> ghosts;  // owner rank -> local ghost ids (local order)
+    std::unordered_map<std::int64_t, Index> owned;  // gid -> local id
+    for (index_t i = 0; i < n; ++i) {
+      PORTEX_REQUIRE(owner[i] >= 0 && owner[i] < size, "owner " << owner[i] << " out of range");
+      if (owner[i] == rank)
+        owned.emplace(gid[i], static_cast<Index>(i));
+      else
+        ghosts[owner[i]].push_back(static_cast<Index>(i));
+    }
+
+    std::vector<int> req_count(static_cast<std::size_t>(size), 0), inc_count(static_cast<std::size_t>(size), 0);
+    std::vector<int> recv_ranks;
+    std::vector<Index> recv_off{0}, recv_idx;
+    std::vector<std::int64_t> req_gids;
+    for (auto& kv : ghosts) {
+      PORTEX_REQUIRE(kv.second.size() <= static_cast<std::size_t>(INT_MAX), "too many ghosts");
+      req_count[static_cast<std::size_t>(kv.first)] = static_cast<int>(kv.second.size());
+      recv_ranks.push_back(kv.first);
+      for (Index i : kv.second) {
+        recv_idx.push_back(i);
+        req_gids.push_back(gid[i]);
+      }
+      recv_off.push_back(static_cast<Index>(recv_idx.size()));
+    }
+    PORTEX_MPI_CHECK(MPI_Alltoall(req_count.data(), 1, MPI_INT, inc_count.data(), 1, MPI_INT, comm));
+
+    std::vector<int> sdispl(static_cast<std::size_t>(size), 0), rdispl(static_cast<std::size_t>(size), 0);
+    long long stot = 0, rtot = 0;
+    for (int p = 0; p < size; ++p) {
+      sdispl[static_cast<std::size_t>(p)] = static_cast<int>(stot);
+      rdispl[static_cast<std::size_t>(p)] = static_cast<int>(rtot);
+      stot += req_count[static_cast<std::size_t>(p)];
+      rtot += inc_count[static_cast<std::size_t>(p)];
+    }
+    PORTEX_REQUIRE(stot <= INT_MAX && rtot <= INT_MAX, "halo too large for MPI_Alltoallv int counts");
+    std::vector<std::int64_t> inc_gids(static_cast<std::size_t>(rtot));
+    PORTEX_MPI_CHECK(MPI_Alltoallv(req_gids.data(), req_count.data(), sdispl.data(), MPI_INT64_T,
+                                   inc_gids.data(), inc_count.data(), rdispl.data(), MPI_INT64_T, comm));
+
+    std::vector<int> send_ranks;
+    std::vector<Index> send_off{0}, send_idx;
+    for (int p = 0; p < size; ++p) {
+      const int c = inc_count[static_cast<std::size_t>(p)];
+      if (c == 0) continue;
+      send_ranks.push_back(p);
+      for (int k = 0; k < c; ++k) {
+        const std::int64_t g = inc_gids[static_cast<std::size_t>(rdispl[static_cast<std::size_t>(p)] + k)];
+        auto it = owned.find(g);
+        PORTEX_REQUIRE(it != owned.end(),
+                       "rank " << rank << " asked by rank " << p << " for gid " << g << " it does not own");
+        send_idx.push_back(it->second);
+      }
+      send_off.push_back(static_cast<Index>(send_idx.size()));
+    }
+    return HaloExchange(comm, std::move(host), std::move(device), std::move(send_ranks), send_off,
+                        send_idx, std::move(recv_ranks), recv_off, recv_idx, gpu_aware);
+  }
+
+  index_t send_count() const noexcept { return send_off_.back(); }
+  index_t recv_count() const noexcept { return recv_off_.back(); }
+  const std::vector<int>& send_ranks() const noexcept { return send_ranks_; }
+  const std::vector<int>& recv_ranks() const noexcept { return recv_ranks_; }
+  bool gpu_aware() const noexcept { return gpu_aware_; }
+  // True when transfers go through host staging buffers.
+  bool staged() const noexcept { return dev_->memory_space() == MemorySpace::Device && !gpu_aware_; }
+
+  // Updates ghost rows of an entities-by-ncomp matrix (coordinates, fields)
+  // on the device side, in whatever layout the device copy uses. Requires
+  // the device copy to be current; marks it modified. Collective over the
+  // neighbors.
+  template <class T, class DL, class HL>
+  void exchange(DualMatrix<T, DL, HL>& data) {
+    PORTEX_REQUIRE(!data.need_sync_device(), "HaloExchange works on device data; call sync_device() first");
+    exchange_view(data.device_view());
+    data.modify_device();
+  }
+
+  // Same for a flat DualArray holding `ncomp` values per entity, entity major.
+  template <class T>
+  void exchange(DualArray<T>& data, int ncomp = 1) {
+    PORTEX_REQUIRE(ncomp >= 1 && data.size() % ncomp == 0, "ncomp " << ncomp << " vs size " << data.size());
+    PORTEX_REQUIRE(!data.need_sync_device(), "HaloExchange works on device data; call sync_device() first");
+    exchange_view(MatrixView<T, LayoutRight>{data.device_view().data(), data.size() / ncomp, ncomp});
+    data.modify_device();
+  }
+
+  // Low level: exchange ghost rows of a matrix view in device memory (rows
+  // are local entity ids). Does not touch any modification flags.
+  template <class T, class L>
+  void exchange_view(MatrixView<T, L> d) {
+    const index_t ncomp = d.cols;
+    const Executor& dev = *dev_;
+    const index_t ns = send_count() * ncomp, nr = recv_count() * ncomp;
+    const std::size_t sbytes = static_cast<std::size_t>(ns) * sizeof(T);
+    const std::size_t rbytes = static_cast<std::size_t>(nr) * sizeof(T);
+    ensure(dsend_, sbytes, dev_);
+    ensure(drecv_, rbytes, dev_);
+
+    // Pack on the device. Views are copied into locals: no `this` capture.
+    T* const sbuf = reinterpret_cast<T*>(dsend_.data());
+    T* const rbuf = reinterpret_cast<T*>(drecv_.data());
+    const View<const Index> sidx = send_idx_.view();
+    const View<const Index> ridx = recv_idx_.view();
+    const index_t nc = ncomp;
+    parallel_for(dev, ns, PORTEX_LAMBDA(index_t k) {
+      sbuf[k] = d(sidx[k / nc], k % nc);
+    });
+    dev.synchronize();  // MPI is not stream aware
+
+    unsigned char* mpi_send = dsend_.data();
+    unsigned char* mpi_recv = drecv_.data();
+    if (staged()) {
+      ensure(hsend_, sbytes, stage_exec_);
+      ensure(hrecv_, rbytes, stage_exec_);
+      copy_bytes(*stage_exec_, hsend_.data(), dev, dsend_.data(), sbytes, Sync::Blocking);
+      mpi_send = hsend_.data();
+      mpi_recv = hrecv_.data();
+    }
+
+    std::vector<MPI_Request> reqs;
+    reqs.reserve(send_ranks_.size() + recv_ranks_.size());
+    for (std::size_t p = 0; p < recv_ranks_.size(); ++p) {
+      const std::size_t off = static_cast<std::size_t>(recv_off_[p]) * ncomp * sizeof(T);
+      const std::size_t len = static_cast<std::size_t>(recv_off_[p + 1] - recv_off_[p]) * ncomp * sizeof(T);
+      PORTEX_REQUIRE(len <= static_cast<std::size_t>(INT_MAX), "message exceeds INT_MAX bytes");
+      reqs.emplace_back();
+      PORTEX_MPI_CHECK(MPI_Irecv(mpi_recv + off, static_cast<int>(len), MPI_BYTE, recv_ranks_[p], kTag,
+                                 comm_, &reqs.back()));
+    }
+    for (std::size_t p = 0; p < send_ranks_.size(); ++p) {
+      const std::size_t off = static_cast<std::size_t>(send_off_[p]) * ncomp * sizeof(T);
+      const std::size_t len = static_cast<std::size_t>(send_off_[p + 1] - send_off_[p]) * ncomp * sizeof(T);
+      PORTEX_REQUIRE(len <= static_cast<std::size_t>(INT_MAX), "message exceeds INT_MAX bytes");
+      reqs.emplace_back();
+      PORTEX_MPI_CHECK(MPI_Isend(mpi_send + off, static_cast<int>(len), MPI_BYTE, send_ranks_[p], kTag,
+                                 comm_, &reqs.back()));
+    }
+    PORTEX_MPI_CHECK(MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(), MPI_STATUSES_IGNORE));
+
+    if (staged()) copy_bytes(dev, drecv_.data(), *stage_exec_, hrecv_.data(), rbytes, Sync::Blocking);
+
+    parallel_for(dev, nr, PORTEX_LAMBDA(index_t k) {
+      d(ridx[k / nc], k % nc) = rbuf[k];
+    });
+  }
+
+ private:
+  static constexpr int kTag = 0x5054;  // "PT"
+
+  Array<Index> upload(const std::vector<Index>& v) {
+    Array<Index> a(dev_, static_cast<index_t>(v.size()));
+    if (!v.empty()) {
+      HostExecutor h(false);
+      copy_bytes(*dev_, a.data(), h, v.data(), v.size() * sizeof(Index), Sync::Blocking);
+    }
+    return a;
+  }
+  static void ensure(Array<unsigned char>& buf, std::size_t bytes, const std::shared_ptr<Executor>& exec) {
+    if (static_cast<std::size_t>(buf.size()) < bytes) buf = Array<unsigned char>(exec, static_cast<index_t>(bytes));
+  }
+
+  MPI_Comm comm_;
+  std::shared_ptr<Executor> host_, dev_, stage_exec_;
+  std::vector<int> send_ranks_, recv_ranks_;
+  std::vector<Index> send_off_, recv_off_;
+  Array<Index> send_idx_, recv_idx_;
+  Array<unsigned char> dsend_, drecv_, hsend_, hrecv_;
+  bool gpu_aware_;
+};
+
+}  // namespace mpi
+}  // namespace portex
