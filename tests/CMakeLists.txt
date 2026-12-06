@@ -34,3 +34,8 @@ if(PORTEX_VTK_PYTHON)
   set_tests_properties(vtu_with_vtk PROPERTIES DEPENDS mesh)
 endif()
 
+if(PORTEX_ENABLE_MOAB)
+  portex_add_test(test_moab)
+  add_test(NAME moab COMMAND test_moab WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+  set_tests_properties(moab PROPERTIES TIMEOUT 300)
+endif()
