@@ -148,8 +148,9 @@ Nothing here has run on a GPU yet.
 | Test sensitivity | verified | 16 planted bugs (8 general, 4 coordinate layout, 4 MOAB/layout), each caught |
 | Downstream `find_package` | verified | installed package consumed by a separate project |
 | CUDA backend compiles | verified, compile only | Clang 18 as CUDA compiler, sm_70/80/90 through ptxas; binaries pass host/emulated tests |
-| nvcc build | see CI | `moab.yml` builds everything with nvcc (no GPU on hosted runners) |
-| CUDA kernels execute correctly | **not verified** | needs a GPU: `gpu` job in `moab.yml` (self hosted runner) |
+| nvcc build | verified, compile + host paths | GitHub Actions: nvcc 12.6.85 with GCC 13.2 compiles every test and example (MOAB example included, OpenMP on, sm_70/80/90); all pass on host and emulated device paths |
+| MOAB CI | verified | GitHub Actions: conda-forge MOAB 5.5.1 + GCC 15.3, 13/13 tests, generate -> `mbconvert` -> device queries -> tags in `.h5m` |
+| CUDA kernels execute correctly | **not verified** | needs a GPU: register a self hosted runner labelled `gpu` and set the repository variable `PORTEX_GPU_RUNNER=true` to enable the `gpu` job in `moab.yml` |
 | HIP backend | **not verified** | no ROCm toolchain available |
-| CUDA + OpenMP with Clang as CUDA compiler | **not verified** | needs LLVM's OpenMP runtime; nvcc uses `-Xcompiler` |
+| CUDA + OpenMP | verified with nvcc | compile + host paths in CI; not checked with Clang as the CUDA compiler (needs LLVM's OpenMP runtime) |
 | GPU aware MPI path | **not verified** | requires a GPU and a CUDA/ROCm aware MPI |
