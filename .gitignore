@@ -1,0 +1,9 @@
+build*/
+install/
+.cache/
+compile_commands.json
+*.vtu
+*.pvtu
+*.h5m
+*.vtk
+__pycache__/
