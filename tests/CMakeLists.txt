@@ -1,0 +1,12 @@
+function(portex_add_test name)
+  add_executable(${name} ${name}.cpp)
+  portex_device_sources(${name}.cpp)
+  target_link_libraries(${name} PRIVATE portex::portex)
+  target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  if(PORTEX_WARNINGS_AS_ERRORS)
+    target_compile_options(${name} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic -Werror>)
+  endif()
+endfunction()
+
+portex_add_test(test_core)
+add_test(NAME core COMMAND test_core)
