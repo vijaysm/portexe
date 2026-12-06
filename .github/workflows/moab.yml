@@ -16,6 +16,10 @@ on:
 
 env:
   MOAB_SPEC: moab=5.5.1=mpi_mpich_notempest*
+  # conda-forge MPICH runs over UCX. Some hosted runner VMs expose an Azure
+  # MANA NIC on which UCX's verbs transport fails inside MPI_Init; single
+  # node runs only need shared memory (and TCP as a fallback).
+  UCX_TLS: self,sm,tcp
 
 jobs:
   moab-host:
