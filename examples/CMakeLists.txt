@@ -24,3 +24,14 @@ if(PORTEX_ENABLE_MPI)
   endif()
 endif()
 
+if(PORTEX_ENABLE_MOAB)
+  add_executable(moab_gpu_query moab_gpu_query.cpp)
+  portex_device_sources(moab_gpu_query.cpp)
+  target_include_directories(moab_gpu_query PRIVATE ${PROJECT_SOURCE_DIR}/tests)  # moab_meshes.hpp
+  target_link_libraries(moab_gpu_query PRIVATE portex::portex)
+  if(PORTEX_BUILD_TESTS)
+    add_test(NAME example_moab_gpu_query COMMAND moab_gpu_query
+             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+    set_tests_properties(example_moab_gpu_query PROPERTIES TIMEOUT 120)
+  endif()
+endif()
