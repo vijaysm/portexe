@@ -93,7 +93,7 @@ cmake --install build --prefix $HOME/opt/portex
 | `PORTEX_VTK_PYTHON` | empty | Python with `vtk` to validate written `.vtu` files |
 
 With MOAB, use the MPI that MOAB was built with. A conda-forge MOAB
-(`moab=5.5.1=mpi_mpich*`) works out of the box; see `.github/workflows/moab.yml`.
+(`moab=5.7.0=mpi_mpich*`) works out of the box; see `.github/workflows/moab.yml`.
 
 Use from another project:
 
@@ -143,14 +143,14 @@ Nothing here has run on a GPU yet.
 | Memory safety | verified | ASan + UBSan + bounds checks clean; LeakSanitizer clean on host tests |
 | MPI halo exchange | verified | MPICH, 1 to 4 ranks; double, float, int64; 1 to 3 components; both layouts |
 | Partition independence | verified | 12 smoothing iterations on P ranks equal 1 rank (max diff 0) |
-| MOAB bridge | verified | MOAB 5.5.1 (conda-forge): centroids, valence, facet neighbors, measures, bounding box, nearest vertex all equal MOAB's answers; tags and coordinates round trip; `.h5m` file round trip |
+| MOAB bridge | verified | MOAB 5.7.0 and 5.5.1 (conda-forge): centroids, valence, facet neighbors, measures, bounding box, nearest vertex all equal MOAB's answers; tags and coordinates round trip; `.h5m` file round trip |
 | VTU/PVTU output | verified | parsed by VTK's XML readers (counts, cell types, fields, every point coordinate) |
 | Test sensitivity | verified | 16 planted bugs (8 general, 4 coordinate layout, 4 MOAB/layout), each caught |
 | Downstream `find_package` | verified | installed package consumed by a separate project |
 | CUDA backend compiles | verified, compile only | Clang 18 as CUDA compiler, sm_70/80/90 through ptxas; binaries pass host/emulated tests |
 | nvcc build | verified, compile + host paths | GitHub Actions: nvcc 12.6.85 with GCC 13.2 compiles every test and example (MOAB example included, OpenMP on, sm_70/80/90); all pass on host and emulated device paths |
-| MOAB CI | verified | GitHub Actions: conda-forge MOAB 5.5.1 + GCC 15.3, 13/13 tests, generate -> `mbconvert` -> device queries -> tags in `.h5m` |
-| CUDA kernels execute correctly | **not verified** | needs a GPU: register a self hosted runner labelled `gpu` and set the repository variable `PORTEX_GPU_RUNNER=true` to enable the `gpu` job in `moab.yml` |
+| MOAB CI | verified | GitHub Actions: conda-forge MOAB 5.7.0 + GCC 15.3, 13/13 tests, generate -> `mbconvert` -> device queries -> tags in `.h5m` |
+| CUDA kernels execute correctly | **not verified** | needs a GPU runner: see `docs/gpu-runners.md` |
 | HIP backend | **not verified** | no ROCm toolchain available |
 | CUDA + OpenMP | verified with nvcc | compile + host paths in CI; not checked with Clang as the CUDA compiler (needs LLVM's OpenMP runtime) |
 | GPU aware MPI path | **not verified** | requires a GPU and a CUDA/ROCm aware MPI |

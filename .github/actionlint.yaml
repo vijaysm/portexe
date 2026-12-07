@@ -1,0 +1,4 @@
+self-hosted-runner:
+  # custom label of the self hosted NVIDIA runner (docs/gpu-runners.md)
+  labels:
+    - gpu

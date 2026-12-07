@@ -6,8 +6,9 @@ name: moab
 #
 # Hosted runners have no GPU: the CUDA job compiles everything with nvcc and
 # runs the host and emulated device paths. The `gpu` job runs the same suite
-# on real hardware on a self hosted runner labelled `gpu`; it is skipped
-# unless the repository variable PORTEX_GPU_RUNNER is set to 'true'.
+# on real hardware on a self hosted runner labelled `gpu` (see
+# docs/gpu-runners.md); it is skipped unless the repository variable
+# PORTEX_GPU_RUNNER is set to 'true', and never runs for fork pull requests.
 
 on:
   push:
@@ -97,9 +98,24 @@ jobs:
         run: cd build && ctest --output-on-failure
 
   gpu:
-    name: GPU (self hosted)
-    if: ${{ vars.PORTEX_GPU_RUNNER == 'true' }}
-    runs-on: [self-hosted, linux, gpu]
+    name: GPU (self hosted, NVIDIA)
+    # The repository is public: code from forks must never reach a machine
+    # you own, so fork pull requests are excluded here in addition to the
+    # repository's approval setting for outside contributors.
+    if: >-
+      vars.PORTEX_GPU_RUNNER == 'true' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, Linux, X64, gpu]
+    timeout-minutes: 60
+    concurrency:
+      group: gpu-runner-${{ github.ref }}
+      cancel-in-progress: true
+    # Toolchain in a container: the host only needs the NVIDIA driver, Docker
+    # and the NVIDIA Container Toolkit.
+    container:
+      image: nvidia/cuda:12.6.3-devel-ubuntu24.04
+      options: --gpus all
     defaults:
       run:
         shell: bash -el {0}
@@ -107,25 +123,46 @@ jobs:
       MPICH_CXX: g++
       MPICH_CC: gcc
     steps:
+      - name: System packages
+        shell: bash
+        run: apt-get update && apt-get install -y --no-install-recommends g++ git ca-certificates curl bzip2
       - uses: actions/checkout@v4
-      - run: nvidia-smi
+      - name: GPU visible in the container
+        shell: bash
+        run: nvidia-smi
       - uses: mamba-org/setup-micromamba@v2
         with:
           environment-name: moab
           create-args: >-
             -c conda-forge ${{ env.MOAB_SPEC }} cmake ninja python=3.12
-      - name: Configure
+          cache-environment: true
+      - name: Configure (architecture of the installed GPU)
         run: >
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           -DPORTEX_DEVICE=CUDA -DCMAKE_CUDA_ARCHITECTURES=native
-          -DCMAKE_CXX_COMPILER=g++ -DMPI_CXX_COMPILER=$CONDA_PREFIX/bin/mpicxx
+          -DCMAKE_CXX_COMPILER=g++ -DCMAKE_CUDA_HOST_COMPILER=g++
+          -DMPI_CXX_COMPILER=$CONDA_PREFIX/bin/mpicxx
           -DCMAKE_PREFIX_PATH=$CONDA_PREFIX -DMOAB_DIR=$CONDA_PREFIX/lib/cmake/MOAB
-          -DPORTEX_ENABLE_MOAB=ON -DPORTEX_ENABLE_MPI=ON
-      - run: cmake --build build -j
-      - name: Test (adds pinned+gpu and pageable+gpu executor pairs)
+          -DPORTEX_ENABLE_MOAB=ON -DPORTEX_ENABLE_MPI=ON -DPORTEX_ENABLE_OPENMP=ON
+          -DPORTEX_TEST_MAX_RANKS=2
+      - name: Build
+        run: cmake --build build -j
+      - name: Fail unless the tests see the GPU
+        run: |
+          ./build/tests/test_core | tee core.txt
+          if grep -q "no GPU visible" core.txt; then echo "::error::tests ran without a GPU"; exit 1; fi
+      - name: Test (pinned+gpu and pageable+gpu executor pairs included)
         run: cd build && ctest --output-on-failure
       - name: MOAB file pipeline on the GPU
         run: |
           python scripts/generate_mesh.py hex 400 300 hex.vtk
           mbconvert hex.vtk hex.h5m
-          ./build/examples/moab_gpu_query hex.h5m hex_out.h5m
+          ./build/examples/moab_gpu_query hex.h5m hex_out.h5m | tee query.txt
+          grep -q "device Cuda" query.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gpu-output
+          path: |
+            core.txt
+            query.txt
