@@ -2,7 +2,7 @@
 //
 // MOAB <-> portex::Mesh bridge (requires PORTEX_ENABLE_MOAB).
 //
-// Tested against MOAB 5.5.1 by tests/test_moab.cpp, which compares portex
+// Tested against MOAB 5.7.0 (and 5.5.1) by tests/test_moab.cpp, which compares portex
 // device answers (centroids, valence, facet neighbors, measures, bounding
 // box, nearest vertex) with MOAB's own API answers. Uses
 // get_entities_by_dimension, get_connectivity, the interleaved

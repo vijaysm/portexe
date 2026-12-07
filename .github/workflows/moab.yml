@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
 
 env:
-  MOAB_SPEC: moab=5.5.1=mpi_mpich_notempest*
+  MOAB_SPEC: moab=5.7.0=mpi_mpich_notempest*
   # conda-forge MPICH runs over UCX. Some hosted runner VMs expose an Azure
   # MANA NIC on which UCX's verbs transport fails inside MPI_Init; single
   # node runs only need shared memory (and TCP as a fallback).
@@ -23,7 +23,7 @@ env:
 
 jobs:
   moab-host:
-    name: MOAB 5.5.1, OpenMP + MPICH (conda-forge toolchain)
+    name: MOAB 5.7.0, OpenMP + MPICH (conda-forge toolchain)
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -62,7 +62,7 @@ jobs:
             query.txt
 
   moab-cuda:
-    name: MOAB 5.5.1 + CUDA 12.6 (nvcc compile, host and emulated paths)
+    name: MOAB 5.7.0 + CUDA 12.6 (nvcc compile, host and emulated paths)
     runs-on: ubuntu-24.04
     container: nvidia/cuda:12.6.3-devel-ubuntu24.04
     defaults:
