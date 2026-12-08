@@ -9,6 +9,7 @@
 #include "moab/Core.hpp"
 #include "moab/MeshTopoUtil.hpp"
 #include "moab_meshes.hpp"
+#include "moab_verify.hpp"
 #include "portex/moab/adapter.hpp"
 #include "portex_test.hpp"
 
@@ -18,16 +19,6 @@
 
 using namespace portex;
 using moab::EntityHandle;
-
-// MOAB reference: elements sharing a (dim-1) facet with e, built by asking
-// MOAB for e's facets (created if missing) and the facets' elements.
-std::vector<EntityHandle> moab_facet_neighbors(moab::Interface& mb, EntityHandle e, int dim) {
-  moab::Range facets, adj;
-  mb.get_adjacencies(&e, 1, dim - 1, true, facets);
-  mb.get_adjacencies(facets, dim, false, adj, moab::Interface::UNION);
-  adj.erase(e);
-  return std::vector<EntityHandle>(adj.begin(), adj.end());
-}
 
 template <class L>
 void check_against_moab(moab::Core& mb, int dim, const ptest::ExecPair& p, double expected_total_measure) {
@@ -69,47 +60,7 @@ void check_against_moab(moab::Core& mb, int dim, const ptest::ExecPair& p, doubl
   const auto box = algo::bounding_box(m);
   const auto mv = meas.data.device_view().vec();
   const double total = parallel_reduce_sum<double>(*p.dev, ne, PORTEX_LAMBDA(index_t e, double& a) { a += mv[e]; });
-  m.sync_host();
-
-  // ---------------------------------------------- compare with MOAB
-  moab::MeshTopoUtil mtu(&mb);
-  bool cent_ok = true, nb_ok = true;
-  const auto eo = m.e2e_offsets().host_view();
-  const auto el = m.e2e().host_view();
-  index_t e = 0;
-  for (auto it = b.elems.begin(); it != b.elems.end(); ++it, ++e) {
-    double avg[3];
-    mtu.get_average_position(*it, avg);
-    for (int d = 0; d < 3; ++d) cent_ok = cent_ok && std::fabs(cent.data.host_view()(e, d) - avg[d]) < 1e-14;
-    std::vector<EntityHandle> ours;
-    for (index_t k = eo[e]; k < eo[e + 1]; ++k) ours.push_back(b.elems[static_cast<std::size_t>(el[k])]);
-    std::sort(ours.begin(), ours.end());
-    nb_ok = nb_ok && ours == moab_facet_neighbors(mb, *it, dim);
-  }
-  PT_CHECK(cent_ok);
-  PT_CHECK(nb_ok);
-
-  bool val_ok = true;
-  index_t v = 0;
-  for (auto it = b.verts.begin(); it != b.verts.end(); ++it, ++v) {
-    moab::Range adj;
-    EntityHandle h = *it;
-    mb.get_adjacencies(&h, 1, dim, false, adj);
-    val_ok = val_ok && val.data.host_view()(v, 0) == static_cast<double>(adj.size());
-  }
-  PT_CHECK(val_ok);
-  PT_CHECK_NEAR(total, expected_total_measure, 1e-12);
-
-  double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
-  for (index_t i = 0; i < nv; ++i)
-    for (int d = 0; d < 3; ++d) {
-      lo[d] = std::min(lo[d], xyz[static_cast<std::size_t>(3 * i + d)]);
-      hi[d] = std::max(hi[d], xyz[static_cast<std::size_t>(3 * i + d)]);
-    }
-  PT_CHECK(box.lo.x == lo[0] && box.lo.y == lo[1] && box.lo.z == lo[2] && box.hi.x == hi[0] &&
-           box.hi.y == hi[1] && box.hi.z == hi[2]);
-
-  // Nearest vertex: device answer as a MOAB handle vs brute force on MOAB coords.
+  // Nearest vertex for probe points spread over the mesh.
   const index_t nq = 25;
   DualMatrix<double, L> q(p.host, p.dev, nq, 3);
   for (index_t i = 0; i < nq; ++i) {
@@ -123,21 +74,15 @@ void check_against_moab(moab::Core& mb, int dim, const ptest::ExecPair& p, doubl
   algo::nearest_vertex<double, std::int32_t, L, L>(m, q.device_view(), near.device_view());
   near.modify_device();
   near.sync_host();
-  bool nn_ok = true;
-  for (index_t i = 0; i < nq; ++i) {
-    std::size_t best = 0;
-    double bd = 1e300;
-    for (std::size_t k = 0; k < static_cast<std::size_t>(nv); ++k) {
-      double dd = 0;
-      for (int d = 0; d < 3; ++d) dd += std::pow(xyz[3 * k + static_cast<std::size_t>(d)] - q.host_view()(i, d), 2);
-      if (dd < bd) {
-        bd = dd;
-        best = k;
-      }
-    }
-    nn_ok = nn_ok && b.verts[static_cast<std::size_t>(near.host_view()[i])] == b.verts[best];
-  }
-  PT_CHECK(nn_ok);
+  m.sync_host();
+
+  // ---------------------------------------------- compare with MOAB
+  const auto rep = moab_verify::compare(mb, dim, b, cent.data.host_view(), val.data.host_view().vec(), box,
+                                        q.host_view(), near.host_view(), nq);
+  if (!rep.ok()) rep.print(stderr);
+  PT_CHECK(rep.ok());
+  PT_CHECK(rep.max_centroid_err <= 1e-14);
+  PT_CHECK_NEAR(total, expected_total_measure, 1e-12);
 
   // ---------------------------------------------- results back into MOAB
   moab_bridge::export_field(mb, b, "valence");
