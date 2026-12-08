@@ -21,13 +21,8 @@ if(PORTEX_ENABLE_MPI)
 endif()
 if(PORTEX_ENABLE_MOAB)
   find_dependency(MOAB)
-  find_library(PORTEX_MOAB_LIBRARY NAMES MOAB HINTS ${MOAB_LIBRARY_DIRS} NO_DEFAULT_PATH)
-  if(NOT TARGET portex::moab)
-    add_library(portex::moab UNKNOWN IMPORTED)
-    set_target_properties(portex::moab PROPERTIES
-      IMPORTED_LOCATION "${PORTEX_MOAB_LIBRARY}"
-      INTERFACE_INCLUDE_DIRECTORIES "${MOAB_INCLUDE_DIRS}")
-  endif()
+  include("${CMAKE_CURRENT_LIST_DIR}/PortexHelpers.cmake")
+  portex_make_moab_target()
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/portexTargets.cmake")

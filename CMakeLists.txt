@@ -69,19 +69,8 @@ endif()
 
 # ------------------------------------------------------------------ MOAB ---
 if(PORTEX_ENABLE_MOAB)
-  # MOABConfig.cmake (MOAB 5.x) sets MOAB_INCLUDE_DIRS, MOAB_LIBRARY_DIRS and
-  # MOAB_LIBS ("-lMOAB"); it defines no imported target, so make one.
   find_package(MOAB REQUIRED)
-  find_library(PORTEX_MOAB_LIBRARY NAMES MOAB HINTS ${MOAB_LIBRARY_DIRS} NO_DEFAULT_PATH)
-  if(NOT PORTEX_MOAB_LIBRARY)
-    message(FATAL_ERROR "libMOAB not found in MOAB_LIBRARY_DIRS='${MOAB_LIBRARY_DIRS}'")
-  endif()
-  if(NOT TARGET portex::moab)
-    add_library(portex::moab UNKNOWN IMPORTED)
-    set_target_properties(portex::moab PROPERTIES
-      IMPORTED_LOCATION "${PORTEX_MOAB_LIBRARY}"
-      INTERFACE_INCLUDE_DIRECTORIES "${MOAB_INCLUDE_DIRS}")
-  endif()
+  portex_make_moab_target()  # PortexHelpers.cmake
   target_compile_definitions(portex INTERFACE PORTEX_ENABLE_MOAB)
   # Build tree only: installed consumers recreate portex::moab in portexConfig.
   target_link_libraries(portex INTERFACE $<BUILD_INTERFACE:portex::moab>)
