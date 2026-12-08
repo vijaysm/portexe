@@ -54,3 +54,28 @@ if(PORTEX_ENABLE_MOAB)
     endif()
   endif()
 endif()
+
+# Partitioned MOAB mesh, one device per rank, halo exchange, checked against
+# a serial run and MOAB (needs an MPI build of MOAB).
+if(PORTEX_ENABLE_MOAB AND PORTEX_ENABLE_MPI AND MOAB_USE_MPI)
+  add_executable(moab_mpi_halo moab_mpi_halo.cpp)
+  portex_device_sources(moab_mpi_halo.cpp)
+  target_include_directories(moab_mpi_halo PRIVATE ${PROJECT_SOURCE_DIR}/tests)  # moab_verify.hpp
+  target_link_libraries(moab_mpi_halo PRIVATE portex::portex)
+  # Partitioned files from MOAB's test meshes, 1..PORTEX_TEST_MAX_RANKS
+  # ranks: MPAS (8 parts, and padded polygons), 256 part hexes, tets, Hex27,
+  # and a 2 part file (ranks beyond 2 hold no elements).
+  if(PORTEX_BUILD_TESTS AND PORTEX_MOAB_MESH_DIR AND IS_DIRECTORY "${PORTEX_MOAB_MESH_DIR}")
+    foreach(f IN ITEMS mpas_p8.h5m mpas.h5m 64bricks_512hex_256part.h5m 64bricks_12ktet.h5m spectral.h5m Homme_2pt.h5m)
+      if(EXISTS "${PORTEX_MOAB_MESH_DIR}/${f}")
+        foreach(np RANGE 1 ${PORTEX_TEST_MAX_RANKS})
+          add_test(NAME moab_mpi_halo_${f}_np${np}
+                   COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${np} ${MPIEXEC_PREFLAGS}
+                           $<TARGET_FILE:moab_mpi_halo> ${MPIEXEC_POSTFLAGS} "${PORTEX_MOAB_MESH_DIR}/${f}" 20
+                   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+          set_tests_properties(moab_mpi_halo_${f}_np${np} PROPERTIES PROCESSORS ${np} TIMEOUT 120)
+        endforeach()
+      endif()
+    endforeach()
+  endif()
+endif()

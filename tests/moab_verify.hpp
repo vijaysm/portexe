@@ -90,6 +90,11 @@ Report compare(moab::Interface& mb, int dim, portex::moab_bridge::Binding<Real, 
     }
   const double blo[3] = {double(box.lo.x), double(box.lo.y), double(box.lo.z)};
   const double bhi[3] = {double(box.hi.x), double(box.hi.y), double(box.hi.z)};
+  if (nv == 0) {  // empty part (more ranks than parts): the empty box and no nearest vertex
+    for (int d = 0; d < 3; ++d) r.box += !(std::isinf(blo[d]) && blo[d] > 0) + !(std::isinf(bhi[d]) && bhi[d] < 0);
+    for (index_t q = 0; q < nq; ++q) r.nearest += nearest[q] != -1;
+    return r;
+  }
   for (int d = 0; d < 3; ++d) r.box += (blo[d] != lo[d]) + (bhi[d] != hi[d]);
   const double diag = std::sqrt((hi[0] - lo[0]) * (hi[0] - lo[0]) + (hi[1] - lo[1]) * (hi[1] - lo[1]) +
                                 (hi[2] - lo[2]) * (hi[2] - lo[2]));
