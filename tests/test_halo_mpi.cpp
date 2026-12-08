@@ -33,6 +33,38 @@ void test_plan_consistency() {
   }
 }
 
+// Invalid input on a single rank must throw on every rank (not leave the
+// others waiting in a collective): a duplicated owned global id on rank 0,
+// then an out of range owner on the last rank.
+void test_invalid_plan_input() {
+  auto h = make_host_executor(false);
+  {
+    auto m = gen::make_strip_partition(NX, NY, g_rank, g_size, h, h);
+    if (g_rank == 0) {
+      auto o = m.owner().host_view();
+      auto g = m.global_id().host_view();
+      index_t first = -1;
+      for (index_t v = 0; v < m.num_vertices(); ++v)
+        if (o[v] == 0) {
+          if (first < 0)
+            first = v;
+          else {
+            g[v] = g[first];
+            break;
+          }
+        }
+    }
+    PT_CHECK_THROWS(mpi::HaloExchange<std::int32_t>::from_owners(MPI_COMM_WORLD, h, h, m.owner().host_view(),
+                                                                 m.global_id().host_view()));
+  }
+  {
+    auto m = gen::make_strip_partition(NX, NY, g_rank, g_size, h, h);
+    if (g_rank == g_size - 1) m.owner().host_view()[0] = g_size;
+    PT_CHECK_THROWS(mpi::HaloExchange<std::int32_t>::from_owners(MPI_COMM_WORLD, h, h, m.owner().host_view(),
+                                                                 m.global_id().host_view()));
+  }
+}
+
 // A GPU aware request that the MPI library says it cannot serve must throw
 // (on every rank) instead of crashing inside MPI with a device pointer.
 void test_gpu_aware_guard() {
@@ -190,6 +222,7 @@ int main(int argc, char** argv) {
     ptest::exec_pairs(true);
   }
   ptest::run("halo plan consistency", test_plan_consistency);
+  ptest::run("invalid plan input throws on every rank", test_invalid_plan_input);
   ptest::run("GPU aware request refused when MPI lacks device support", test_gpu_aware_guard);
   ptest::run("ghost values match owners (double/float/int64, ncomp 1..3)", test_exchange);
   ptest::run("coordinate halo exchange (nv x 3, both device layouts)", test_coordinate_exchange);

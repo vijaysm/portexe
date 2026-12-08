@@ -102,6 +102,15 @@ inline MpiGpuSupport mpi_gpu_support() {
   return MpiGpuSupport::Unknown;
 }
 
+// Throws on every rank of comm when any rank passes a non empty message, so
+// an input error found on one rank cannot leave the others waiting in the
+// next collective. Collective.
+inline void collective_require(MPI_Comm comm, const std::string& local_error) {
+  int bad = local_error.empty() ? 0 : 1, any = 0;
+  PORTEX_MPI_CHECK(MPI_Allreduce(&bad, &any, 1, MPI_INT, MPI_MAX, comm));
+  PORTEX_REQUIRE(any == 0, (bad ? local_error : std::string("invalid input on another rank (see its message)")));
+}
+
 // Communication plan for one entity type. Index lists are local entity ids.
 //   send side: for neighbor send_ranks[p], entities send_idx[send_off[p] .. send_off[p+1])
 //   recv side: for neighbor recv_ranks[p], entities recv_idx[recv_off[p] .. recv_off[p+1])
@@ -139,7 +148,10 @@ class HaloExchange {
   // Builds the plan from per entity owner ranks and global ids (host data).
   // Every rank sends its ghost global ids to their owners (MPI_Alltoall of
   // counts + MPI_Alltoallv of ids); owners map ids to local indices.
-  // Collective over comm.
+  // Global ids of owned entities must be unique on their owner (otherwise a
+  // ghost could be matched to the wrong entity); invalid owners, duplicate
+  // owned ids and ids requested from a rank that does not own them throw on
+  // every rank. Collective over comm.
   static HaloExchange from_owners(MPI_Comm comm, std::shared_ptr<Executor> host,
                                   std::shared_ptr<Executor> device, View<const std::int32_t> owner,
                                   View<const std::int64_t> gid, bool gpu_aware = gpu_aware_from_env()) {
@@ -151,13 +163,21 @@ class HaloExchange {
 
     std::map<int, std::vector<Index>> ghosts;  // owner rank -> local ghost ids (local order)
     std::unordered_map<std::int64_t, Index> owned;  // gid -> local id
-    for (index_t i = 0; i < n; ++i) {
-      PORTEX_REQUIRE(owner[i] >= 0 && owner[i] < size, "owner " << owner[i] << " out of range");
-      if (owner[i] == rank)
-        owned.emplace(gid[i], static_cast<Index>(i));
-      else
+    std::string err;
+    for (index_t i = 0; i < n && err.empty(); ++i) {
+      if (owner[i] < 0 || owner[i] >= size) {
+        err = "rank " + std::to_string(rank) + ": owner " + std::to_string(owner[i]) + " of entity " +
+              std::to_string(i) + " out of range";
+      } else if (owner[i] == rank) {
+        const auto ins = owned.emplace(gid[i], static_cast<Index>(i));
+        if (!ins.second)
+          err = "rank " + std::to_string(rank) + ": global id " + std::to_string(gid[i]) + " of owned entities " +
+                std::to_string(ins.first->second) + " and " + std::to_string(i) + " is not unique";
+      } else {
         ghosts[owner[i]].push_back(static_cast<Index>(i));
+      }
     }
+    collective_require(comm, err);
 
     std::vector<int> req_count(static_cast<std::size_t>(size), 0), inc_count(static_cast<std::size_t>(size), 0);
     std::vector<int> recv_ranks;
@@ -197,12 +217,17 @@ class HaloExchange {
       for (int k = 0; k < c; ++k) {
         const std::int64_t g = inc_gids[static_cast<std::size_t>(rdispl[static_cast<std::size_t>(p)] + k)];
         auto it = owned.find(g);
-        PORTEX_REQUIRE(it != owned.end(),
-                       "rank " << rank << " asked by rank " << p << " for gid " << g << " it does not own");
+        if (it == owned.end()) {
+          if (err.empty())
+            err = "rank " + std::to_string(rank) + " asked by rank " + std::to_string(p) + " for global id " +
+                  std::to_string(g) + " it does not own";
+          continue;
+        }
         send_idx.push_back(it->second);
       }
       send_off.push_back(static_cast<Index>(send_idx.size()));
     }
+    collective_require(comm, err);
     return HaloExchange(comm, std::move(host), std::move(device), std::move(send_ranks), send_off,
                         send_idx, std::move(recv_ranks), recv_off, recv_idx, gpu_aware);
   }
