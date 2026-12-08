@@ -1,0 +1,270 @@
+#!/bin/bash -l
+#PBS -N portex-gpu-check
+#PBS -l select=2:system=polaris
+#PBS -l place=scatter
+#PBS -l walltime=0:45:00
+#PBS -l filesystems=home:eagle
+#PBS -q debug
+#PBS -j oe
+# Multi GPU binding and GPU aware MPI check for portex on ALCF machines.
+#
+#   Polaris (2 nodes, 4 x A100 each, cray-mpich, debug queue):
+#     qsub -A <project> scripts/alcf/portex_gpu_check.pbs
+#   Sophia (DGX A100, 8 GPUs per node, Open MPI in /usr/mpi/gcc):
+#     qsub -A <project> -q by-node -l select=1 -l place=scatter scripts/alcf/portex_gpu_check.pbs
+#   Results: summary.txt in the output directory (also printed at the end of the job log).
+#
+# The machine is detected from the hostname (polaris / sophia). Optional
+# environment (pass with qsub -v NAME=value,...):
+#   PORTEX_SRC   clone to use      (default $HOME/portexe, cloned through the ALCF proxy if missing)
+#   PORTEX_REF   commit or branch  (default origin/main)
+#   PORTEX_OUT   output directory  (default $PBS_O_WORKDIR/portex-gpu-check-<jobid>)
+#   MOAB_DIR     .../lib/cmake/MOAB of a MOAB built with this machine's MPI (else MOAB steps skip)
+#   MESH_DIR     MOAB MeshFiles/unittest (default: MOAB_MESH_DIR from MOABConfig.cmake)
+#
+# Steps (one PASS/FAIL/SKIP line each in summary.txt):
+#   build      CUDA sm_80; Polaris: PrgEnv-gnu, nvcc -ccbin=CC, GTL linked;
+#              Sophia: g++ and the system Open MPI
+#   ctest      full suite on one node, host staged halos
+#   bind_*     test_halo_mpi binding table, G = GPUs per node: G ranks with all
+#              GPUs visible, G ranks with one GPU each (CUDA_VISIBLE_DEVICES
+#              wrapper, as the ALCF affinity script does), 2G ranks on G GPUs,
+#              and G ranks per node on 2 nodes; each node must use G distinct GPUs
+#   aware_*    PORTEX_GPU_AWARE_MPI=1 (+ MPICH_GPU_SUPPORT_ENABLED=1 on Polaris):
+#              test_halo_mpi, mpi_smoothing direct vs staged (identical rms
+#              required), moab_mpi_halo staged and direct
+#
+# PORTEX_CHECK_LOCAL=1 runs the same steps on a workstation (plain mpiexec,
+# no PBS, no modules, environment already set up) to test this script.
+#
+# Status: written from the ALCF docs (Polaris running-jobs, using-gpus,
+# compiling pages; Sophia getting-started, running-jobs, compiling pages, all
+# read 2026-12-08) and run locally on one GPU; not yet run at ALCF. Module
+# names for cmake and nvcc under PrgEnv-gnu on Polaris are not documented
+# there and are tried in order below.
+
+set +e
+LOCAL=${PORTEX_CHECK_LOCAL:-0}
+SYSTEM=local
+if [ "$LOCAL" != 1 ]; then
+  case "$(hostname -f 2> /dev/null || hostname)" in
+    *polaris*) SYSTEM=polaris ;;
+    *sophia*) SYSTEM=sophia ;;
+    *) SYSTEM=unknown ;;
+  esac
+fi
+JOB=${PBS_JOBID%%.*}
+JOB=${JOB:-local}
+SRC=${PORTEX_SRC:-$HOME/portexe}
+REF=${PORTEX_REF:-origin/main}
+OUT=${PORTEX_OUT:-${PBS_O_WORKDIR:-/tmp}/portex-gpu-check-$JOB}
+mkdir -p "$OUT"
+SUMMARY=$OUT/summary.txt
+: > "$SUMMARY"
+note() { echo "$*" | tee -a "$SUMMARY"; }
+# record <step> <status> [detail]
+record() { printf "%-26s %-5s %s\n" "$1" "$2" "$3" | tee -a "$SUMMARY"; }
+
+# ------------------------------------------------------------------ env
+# Compute nodes reach the internet only through the ALCF proxy (Polaris
+# running-jobs page; Sophia getting-started page).
+if [ "$LOCAL" != 1 ]; then
+  export http_proxy=http://proxy.alcf.anl.gov:3128 https_proxy=http://proxy.alcf.anl.gov:3128
+  export HTTP_PROXY=$http_proxy HTTPS_PROXY=$https_proxy
+fi
+have() { command -v "$1" > /dev/null 2>&1; }
+case $SYSTEM in
+  polaris)
+    # Default PrgEnv-nvidia -> PrgEnv-gnu (Polaris compiling page);
+    # craype-accel-nvidia80 is loaded by default and provides the GTL.
+    module use /soft/modulefiles > /dev/null 2>&1
+    module swap PrgEnv-nvidia PrgEnv-gnu > /dev/null 2>&1
+    module load craype-accel-nvidia80 > /dev/null 2>&1
+    have nvcc || module load cudatoolkit-standalone > /dev/null 2>&1
+    have nvcc || module load nvidia-mixed > /dev/null 2>&1
+    module load cmake > /dev/null 2>&1 || module load spack-pe-base cmake > /dev/null 2>&1
+    export CC=cc CXX=CC
+    HOSTCXX=CC
+    ;;
+  sophia)
+    # GNU + CUDA on the compute nodes, Open MPI under /usr/mpi/gcc (Sophia
+    # compiling page; the MPI part of that page is marked as needing updates).
+    . /etc/profile
+    module use /soft/modulefiles > /dev/null 2>&1
+    have cmake || module load cmake > /dev/null 2>&1 || module load spack-pe-base cmake > /dev/null 2>&1
+    ompi=$(ls -d /usr/mpi/gcc/openmpi-* 2> /dev/null | sort -V | tail -1)
+    [ -n "$ompi" ] && export PATH=$ompi/bin:$PATH LD_LIBRARY_PATH=$ompi/lib:${LD_LIBRARY_PATH:-}
+    HOSTCXX=g++
+    ;;
+  *) HOSTCXX=${CXX:-g++} ;;
+esac
+G=$(nvidia-smi -L 2> /dev/null | wc -l)
+[ "$G" -ge 1 ] || G=1
+{
+  echo "== environment ($SYSTEM)"; date; hostname
+  [ "$LOCAL" != 1 ] && module list 2>&1
+  nvcc --version | tail -2; $HOSTCXX --version | head -1; cmake --version | head -1
+  echo "mpiexec: $(command -v mpiexec) mpirun: $(command -v mpirun)"
+  echo "CRAY_MPICH_VERSION=${CRAY_MPICH_VERSION:-} GTL: ${PE_MPICH_GTL_DIR_nvidia80:-} ${PE_MPICH_GTL_LIBS_nvidia80:-}"
+  have ompi_info && ompi_info --parsable --all 2> /dev/null | grep -E 'mpi_built_with_cuda_support:value|version:full'
+  nvidia-smi -L; nvidia-smi topo -m
+  [ -n "${PBS_NODEFILE:-}" ] && cat "$PBS_NODEFILE"
+} > "$OUT/env.log" 2>&1
+note "portex GPU check on $SYSTEM, job $JOB, $(date), output in $OUT"
+note "GPUs per node: $G; $(nvcc --version | tail -1)"
+
+# --------------------------------------------------------------- source
+if [ ! -d "$SRC/.git" ]; then git clone -q https://github.com/vijaysm/portexe "$SRC"; fi
+if [ "$LOCAL" != 1 ]; then git -C "$SRC" fetch -q origin && git -C "$SRC" checkout -q --detach "$REF"; fi
+note "portex $(git -C "$SRC" log --oneline -1)"
+
+# ----------------------------------------------------------------- MOAB
+if [ -n "${MOAB_DIR:-}" ] && [ -z "${MESH_DIR:-}" ]; then
+  MESH_DIR=$(sed -n 's/^set(MOAB_MESH_DIR "\(.*\)")/\1/p' "$MOAB_DIR/MOABConfig.cmake")
+fi
+WITH_MOAB=OFF
+[ -n "${MOAB_DIR:-}" ] && [ -f "$MOAB_DIR/MOABConfig.cmake" ] && WITH_MOAB=ON
+note "MOAB: ${MOAB_DIR:-none} (meshes: ${MESH_DIR:-none})"
+
+# ---------------------------------------------------------------- hosts
+if [ -n "${PBS_NODEFILE:-}" ]; then
+  mapfile -t HOSTS < <(sort -u "$PBS_NODEFILE")
+else
+  HOSTS=("$(hostname)")
+fi
+NODES=${#HOSTS[@]}
+NCORES=$(nproc)
+
+# Launch helper: run <nodes> <ranks> -- <command...>
+# Ranks are spread evenly over the first <nodes> hosts and bound to separate
+# cores (depth binding on Polaris, as in the ALCF example scripts).
+run() {
+  local nodes=$1 ranks=$2
+  shift 3
+  local ppn=$((ranks / nodes))
+  case $SYSTEM in
+    polaris)
+      local hf=$OUT/hosts.$nodes
+      printf "%s\n" "${HOSTS[@]:0:$nodes}" > "$hf"
+      local depth=$((NCORES / ppn))
+      [ "$depth" -ge 1 ] || depth=1
+      mpiexec -n "$ranks" --ppn "$ppn" --depth "$depth" --cpu-bind depth --hostfile "$hf" "$@"
+      ;;
+    sophia)
+      local hl
+      hl=$(printf "%s:$ppn," "${HOSTS[@]:0:$nodes}")
+      mpirun -np "$ranks" --host "${hl%,}" --map-by "ppr:$ppn:node" --bind-to none \
+        -x PATH -x LD_LIBRARY_PATH -x CUDA_VISIBLE_DEVICES -x PORTEX_GPU_AWARE_MPI -x OMP_NUM_THREADS "$@"
+      ;;
+    *) mpiexec -n "$ranks" "$@" ;;
+  esac
+}
+
+# One GPU per rank, reverse order on Polaris (local rank 0 runs on NUMA 0,
+# whose GPU is GPU3: Polaris using-gpus page), in order elsewhere.
+WRAP=$OUT/one_gpu_per_rank.sh
+cat > "$WRAP" << EOF
+#!/bin/bash
+lr=\${PMI_LOCAL_RANK:-\${OMPI_COMM_WORLD_LOCAL_RANK:-\${MPI_LOCALRANKID:-0}}}
+if [ "$SYSTEM" = polaris ]; then gpu=\$(($G - 1 - lr % $G)); else gpu=\$((lr % $G)); fi
+export CUDA_VISIBLE_DEVICES=\$gpu
+exec "\$@"
+EOF
+chmod +x "$WRAP"
+
+# ---------------------------------------------------------------- build
+B=$OUT/build
+link_flags=""
+[ "$SYSTEM" = polaris ] && link_flags="${PE_MPICH_GTL_DIR_nvidia80:-} ${PE_MPICH_GTL_LIBS_nvidia80:-}"
+cmake -S "$SRC" -B "$B" -DCMAKE_BUILD_TYPE=Release -DPORTEX_DEVICE=CUDA -DCMAKE_CUDA_ARCHITECTURES=80 \
+  -DCMAKE_CXX_COMPILER="$HOSTCXX" -DCMAKE_CUDA_HOST_COMPILER="$HOSTCXX" -DCMAKE_EXE_LINKER_FLAGS="$link_flags" \
+  -DPORTEX_ENABLE_MPI=ON -DPORTEX_ENABLE_MOAB=$WITH_MOAB ${MOAB_DIR:+-DMOAB_DIR=$MOAB_DIR} \
+  ${MESH_DIR:+-DPORTEX_MOAB_MESH_DIR=$MESH_DIR} -DPORTEX_TEST_MAX_RANKS="$G" \
+  > "$OUT/configure.log" 2>&1 &&
+  cmake --build "$B" -j "$NCORES" > "$OUT/build.log" 2>&1
+rc=$?
+if [ $rc -ne 0 ]; then
+  record build FAIL "see configure.log / build.log"
+  cat "$SUMMARY"
+  exit 1
+fi
+record build PASS "MOAB=$WITH_MOAB"
+
+# ---------------------------------------------------------------- ctest
+export MPICH_GPU_SUPPORT_ENABLED=0 PORTEX_GPU_AWARE_MPI=0 OMP_NUM_THREADS=4
+(cd "$B" && ctest --output-on-failure -j 4 > "$OUT/ctest.log" 2>&1)
+rc=$?
+record ctest "$([ $rc -eq 0 ] && echo PASS || echo FAIL)" "$(grep -E 'tests passed' "$OUT/ctest.log")"
+
+# ------------------------------------------------------- binding (gap 1)
+# bind_step <name> <nodes> <ranks> [wrapper]
+bind_step() {
+  local name=$1 nodes=$2 ranks=$3 wrap=${4:-}
+  local log=$OUT/$name.log
+  run "$nodes" "$ranks" -- $wrap "$B/tests/test_halo_mpi" > "$log" 2>&1
+  local rc=$?
+  local got
+  got=$(grep -oE 'binding: node .*' "$log" | sed 's/binding: //' | tr '\n' ';')
+  local ok=1
+  [ $rc -ne 0 ] && ok=0
+  grep -q 'binding errors' "$log" && ok=0
+  if [ "$LOCAL" != 1 ]; then
+    while read -r n; do [ "$n" = "$G" ] || ok=0; done < <(grep -oE 'on [0-9]+ distinct' "$log" | awk '{print $2}')
+    [ "$(grep -c 'distinct GPU' "$log")" -eq "$nodes" ] || ok=0
+  fi
+  record "$name" "$([ $ok = 1 ] && echo PASS || echo FAIL)" "rc=$rc expect $G GPU(s)/node: $got"
+}
+bind_step "bind_1n${G}r_all_visible" 1 "$G"
+bind_step "bind_1n${G}r_one_per_rank" 1 "$G" "$WRAP"
+bind_step "bind_1n$((2 * G))r_oversub" 1 $((2 * G))
+[ "$NODES" -ge 2 ] && bind_step "bind_2n$((2 * G))r_all_visible" 2 $((2 * G))
+
+# ------------------------------------------------------ GPU aware (gap 2)
+export MPICH_GPU_SUPPORT_ENABLED=1
+aware_halo() {
+  local name=$1 nodes=$2 ranks=$3
+  local log=$OUT/$name.log
+  PORTEX_GPU_AWARE_MPI=1 run "$nodes" "$ranks" -- "$B/tests/test_halo_mpi" > "$log" 2>&1
+  local rc=$?
+  record "$name" "$([ $rc -eq 0 ] && echo PASS || echo FAIL)" \
+    "rc=$rc; $(grep -oE 'MPI device buffer support: [a-z]+' "$log" | head -1)"
+}
+aware_halo "aware_halo_1n${G}r" 1 "$G"
+[ "$NODES" -ge 2 ] && aware_halo "aware_halo_2n$((2 * G))r" 2 $((2 * G))
+
+# Same smoothing, staged and direct: rms history must be identical, and the
+# direct run must report "direct" transfers.
+SN=$NODES
+SR=$((G * NODES))
+PORTEX_GPU_AWARE_MPI=0 run "$SN" "$SR" -- "$B/examples/mpi_smoothing" 512 384 40 "$OUT/sm_staged" \
+  > "$OUT/smooth_staged.log" 2>&1
+r1=$?
+PORTEX_GPU_AWARE_MPI=1 run "$SN" "$SR" -- "$B/examples/mpi_smoothing" 512 384 40 "$OUT/sm_direct" \
+  > "$OUT/smooth_direct.log" 2>&1
+r2=$?
+same=$(diff <(grep rms "$OUT/smooth_staged.log") <(grep rms "$OUT/smooth_direct.log") > /dev/null && echo yes || echo no)
+direct=$(grep -c '(direct)' "$OUT/smooth_direct.log")
+ok=$([ $r1 -eq 0 ] && [ $r2 -eq 0 ] && [ "$same" = yes ] && [ "$direct" -ge 1 ] && echo PASS || echo FAIL)
+record "aware_smoothing_${SN}n${SR}r" "$ok" "rc=$r1/$r2 identical rms: $same; direct: $direct; $(grep -h 'per iteration' "$OUT"/smooth_*.log | tr '\n' ' ')"
+
+if [ "$WITH_MOAB" = ON ] && [ -d "${MESH_DIR:-/nonexistent}" ]; then
+  for f in mpas_p8.h5m 64bricks_512hex_256part.h5m 64bricks_12ktet.h5m; do
+    [ -f "$MESH_DIR/$f" ] || continue
+    for mode in staged direct; do
+      log=$OUT/moab_${mode}_${f%.h5m}.log
+      if [ $mode = direct ]; then export PORTEX_GPU_AWARE_MPI=1; else export PORTEX_GPU_AWARE_MPI=0; fi
+      run "$SN" "$SR" -- "$B/examples/moab_mpi_halo" "$MESH_DIR/$f" 20 > "$log" 2>&1
+      rc=$?
+      res=$(grep -E '^(PASS|FAIL)$' "$log")
+      record "moab_${mode}_${f%.h5m}" "$([ $rc -eq 0 ] && [ "$res" = PASS ] && echo PASS || echo FAIL)" \
+        "rc=$rc $(grep -oE 'serial\| = [0-9.e+-]+' "$log") $(grep -oE '(host staged|GPU aware) halo' "$log")"
+    done
+  done
+  export PORTEX_GPU_AWARE_MPI=0
+else
+  record moab_mpi_halo SKIP "no MOAB_DIR / MESH_DIR"
+fi
+
+note "== done $(date)"
+echo
+cat "$SUMMARY"
