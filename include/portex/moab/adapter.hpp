@@ -61,15 +61,24 @@ Binding<Real, Index, L> import(::moab::Interface& mb, ::moab::EntityHandle set, 
                             void* pcomm_ptr = nullptr) {
   Binding<Real, Index, L> b{Mesh<Real, Index, L>(host, device), {}, {}};
   PORTEX_MOAB_CHECK(mb.get_entities_by_dimension(set, dim, b.elems));
+  // A polyhedron's connectivity lists faces, not vertices.
+  PORTEX_REQUIRE(b.elems.num_of_type(::moab::MBPOLYHEDRON) == 0,
+                 "moab_bridge::import: MBPOLYHEDRON elements are not supported");
   PORTEX_MOAB_CHECK(mb.get_connectivity(b.elems, b.verts, /*corners_only=*/true));
 
   // Connectivity (corner nodes only; higher order nodes are not imported).
+  // Padded polygons (MPAS meshes: every cell stored with the same node
+  // count, the last vertex repeated, ABCDEFFF) lose the repeats, with MOAB's
+  // own rule (Skinner, Intx2Mesh): drop the last node while it equals the
+  // one before and more than three remain.
   std::vector<Index> off{0}, conn;
   std::vector<::moab::EntityHandle> storage;  // for non contiguous (e.g. structured) connectivity
   for (auto it = b.elems.begin(); it != b.elems.end(); ++it) {
     const ::moab::EntityHandle* c = nullptr;
     int n = 0;
     PORTEX_MOAB_CHECK(mb.get_connectivity(*it, c, n, /*corners_only=*/true, &storage));
+    if (mb.type_from_handle(*it) == ::moab::MBPOLYGON)
+      while (n > 3 && c[n - 1] == c[n - 2]) --n;
     for (int k = 0; k < n; ++k) {
       const int idx = b.verts.index(c[k]);
       PORTEX_REQUIRE(idx >= 0, "vertex handle not in vertex range");

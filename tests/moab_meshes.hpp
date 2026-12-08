@@ -14,7 +14,9 @@ namespace moab_meshes {
 //                     (6 nodes, the shared mid edge nodes keep it conforming)
 //   other rows      : (i + j) odd -> two MBTRIs, even -> one MBQUAD
 // Vertices get GLOBAL_ID = 1 + creation index. Returns the 2D elements.
-inline moab::Range build_mixed_2d(moab::Interface& mb, int nx, int ny) {
+// pad_to > 6 stores the hexagons as padded polygons with pad_to nodes, the
+// last vertex repeated (ABCDEFFF), as MOAB's MPAS reader does.
+inline moab::Range build_mixed_2d(moab::Interface& mb, int nx, int ny, int pad_to = 0) {
   std::vector<moab::EntityHandle> v(static_cast<std::size_t>((nx + 1) * (ny + 1)));
   const moab::Tag gid = mb.globalId_tag();
   for (int j = 0; j <= ny; ++j)
@@ -31,8 +33,9 @@ inline moab::Range build_mixed_2d(moab::Interface& mb, int nx, int ny) {
     for (int i = 0; i < nx; ++i) {
       moab::EntityHandle e;
       if (j % 3 == 0 && i % 2 == 0 && i + 1 < nx) {
-        const moab::EntityHandle c[6] = {V(i, j), V(i + 1, j), V(i + 2, j), V(i + 2, j + 1), V(i + 1, j + 1), V(i, j + 1)};
-        mb.create_element(moab::MBPOLYGON, c, 6, e);
+        std::vector<moab::EntityHandle> c = {V(i, j), V(i + 1, j), V(i + 2, j), V(i + 2, j + 1), V(i + 1, j + 1), V(i, j + 1)};
+        while (static_cast<int>(c.size()) < pad_to) c.push_back(c.back());
+        mb.create_element(moab::MBPOLYGON, c.data(), static_cast<int>(c.size()), e);
         elems.insert(e);
         ++i;  // the next cell is part of this polygon
       } else if ((i + j) % 2 == 1) {

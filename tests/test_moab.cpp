@@ -122,6 +122,40 @@ void test_mixed_2d() {
   run_layout<LayoutLeft>(mb, 2, 1.0);
 }
 
+// MPAS meshes read by MOAB store every cell with the same node count, the
+// last vertex repeated; the import must drop the padding (MOAB's own rule).
+void test_padded_polygons() {
+  moab::Core mb;
+  const auto elems = moab_meshes::build_mixed_2d(mb, 10, 7, 8);
+  int padded = 0;
+  for (auto e : elems) padded += mb.type_from_handle(e) == moab::MBPOLYGON;
+  PT_CHECK(padded > 0);
+  auto b = moab_bridge::import(mb, 0, 2, make_host_executor(false), make_emulated_device_executor());
+  bool sizes_ok = true;
+  const auto hv = b.mesh.host_view();
+  for (index_t e = 0; e < b.mesh.num_elements(); ++e) {
+    const index_t k = hv.num_nodes(e);
+    sizes_ok = sizes_ok && (k == 3 || k == 4 || k == 6);
+  }
+  PT_CHECK(sizes_ok);
+  run_layout<LayoutRight>(mb, 2, 1.0);
+  run_layout<LayoutLeft>(mb, 2, 1.0);
+}
+
+// Polyhedron connectivity is faces, not vertices: refuse instead of
+// importing face handles as vertices.
+void test_polyhedron_rejected() {
+  moab::Core mb;
+  const auto hexes = moab_meshes::build_hex_3d(mb, 1, 1.0);
+  moab::Range faces;
+  mb.get_adjacencies(hexes, 2, true, faces, moab::Interface::UNION);
+  std::vector<moab::EntityHandle> f(faces.begin(), faces.end());
+  moab::EntityHandle ph;
+  PT_CHECK(mb.create_element(moab::MBPOLYHEDRON, f.data(), static_cast<int>(f.size()), ph) == moab::MB_SUCCESS);
+  mb.delete_entities(hexes);
+  PT_CHECK_THROWS(moab_bridge::import(mb, 0, 3, make_host_executor(false), make_host_executor(false)));
+}
+
 void test_hex_3d() {
   moab::Core mb;
   moab_meshes::build_hex_3d(mb, 4, 0.25);
@@ -170,6 +204,8 @@ int main(int argc, char** argv) {
   std::printf("test_moab (MOAB %s)\n", MOAB_VERSION);
   ptest::exec_pairs(true);
   ptest::run("mixed 2D mesh (tri, quad, polygon) vs MOAB, both layouts", test_mixed_2d);
+  ptest::run("padded polygons (MPAS convention) vs MOAB, both layouts", test_padded_polygons);
+  ptest::run("polyhedra are rejected", test_polyhedron_rejected);
   ptest::run("3D hex mesh vs MOAB, both layouts", test_hex_3d);
   ptest::run("h5m file round trip through MOAB", test_file_roundtrip);
   const int rc = ptest::finish();
