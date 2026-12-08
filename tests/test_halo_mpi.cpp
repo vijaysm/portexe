@@ -33,6 +33,18 @@ void test_plan_consistency() {
   }
 }
 
+// A GPU aware request that the MPI library says it cannot serve must throw
+// (on every rank) instead of crashing inside MPI with a device pointer.
+void test_gpu_aware_guard() {
+  const auto support = mpi::mpi_gpu_support();
+  for (auto& p : ptest::exec_pairs(false)) {
+    if (!p.dev->is_gpu() || support != mpi::MpiGpuSupport::No) continue;
+    auto m = gen::make_strip_partition(NX, NY, g_rank, g_size, p.host, p.host);
+    PT_CHECK_THROWS(mpi::HaloExchange<std::int32_t>::from_owners(MPI_COMM_WORLD, p.host, p.dev, m.owner().host_view(),
+                                                                 m.global_id().host_view(), true));
+  }
+}
+
 template <class T>
 void check_exchange(const ptest::ExecPair& p, int ncomp) {
   auto m = gen::make_strip_partition(NX, NY, g_rank, g_size, p.host, p.dev);
@@ -172,10 +184,13 @@ int main(int argc, char** argv) {
   MPI_Comm_size(MPI_COMM_WORLD, &g_size);
   ptest::quiet() = g_rank != 0;
   if (g_rank == 0) {
-    std::printf("test_halo_mpi on %d rank(s)\n", g_size);
+    const auto s = mpi::mpi_gpu_support();
+    std::printf("test_halo_mpi on %d rank(s); MPI device buffer support: %s\n", g_size,
+                s == mpi::MpiGpuSupport::Yes ? "yes" : (s == mpi::MpiGpuSupport::No ? "no" : "unknown"));
     ptest::exec_pairs(true);
   }
   ptest::run("halo plan consistency", test_plan_consistency);
+  ptest::run("GPU aware request refused when MPI lacks device support", test_gpu_aware_guard);
   ptest::run("ghost values match owners (double/float/int64, ncomp 1..3)", test_exchange);
   ptest::run("coordinate halo exchange (nv x 3, both device layouts)", test_coordinate_exchange);
   ptest::run("smoothing is partition independent", test_partition_independence);

@@ -14,7 +14,9 @@
 //    pinned host buffers. GPU awareness is opt in (environment variable
 //    PORTEX_GPU_AWARE_MPI=1 or the constructor flag) because passing device
 //    pointers to an MPI without GPU support crashes rather than failing
-//    cleanly.
+//    cleanly. When the MPI library can say whether it supports the backend
+//    (mpi_gpu_support(): MPICH >= 4 and Open MPI), a GPU aware request it
+//    does not support throws instead of crashing.
 #pragma once
 
 #if !defined(PORTEX_ENABLE_MPI)
@@ -22,6 +24,9 @@
 #endif
 
 #include <mpi.h>
+#if defined(OPEN_MPI) && OPEN_MPI
+#include <mpi-ext.h>  // MPIX_Query_cuda_support / MPIX_Query_rocm_support
+#endif
 
 #include <algorithm>
 #include <climits>
@@ -77,6 +82,26 @@ inline bool gpu_aware_from_env() {
   return v != nullptr && (std::string(v) == "1" || std::string(v) == "ON" || std::string(v) == "on");
 }
 
+// Does the MPI library accept device pointers of the compiled backend?
+// Unknown when it has no query (e.g. older Cray MPICH); then the user's
+// PORTEX_GPU_AWARE_MPI choice is trusted. Call after MPI_Init.
+enum class MpiGpuSupport { Yes, No, Unknown };
+
+inline MpiGpuSupport mpi_gpu_support() {
+#if defined(PORTEX_ENABLE_CUDA) && defined(MPIX_GPU_SUPPORT_CUDA)  // MPICH >= 4.0
+  int ok = 0;
+  if (MPIX_GPU_query_support(MPIX_GPU_SUPPORT_CUDA, &ok) == MPI_SUCCESS) return ok ? MpiGpuSupport::Yes : MpiGpuSupport::No;
+#elif defined(PORTEX_ENABLE_HIP) && defined(MPIX_GPU_SUPPORT_HIP)
+  int ok = 0;
+  if (MPIX_GPU_query_support(MPIX_GPU_SUPPORT_HIP, &ok) == MPI_SUCCESS) return ok ? MpiGpuSupport::Yes : MpiGpuSupport::No;
+#elif defined(PORTEX_ENABLE_CUDA) && defined(MPIX_CUDA_AWARE_SUPPORT)  // Open MPI
+  return MPIX_Query_cuda_support() ? MpiGpuSupport::Yes : MpiGpuSupport::No;
+#elif defined(PORTEX_ENABLE_HIP) && defined(MPIX_ROCM_AWARE_SUPPORT)
+  return MPIX_Query_rocm_support() ? MpiGpuSupport::Yes : MpiGpuSupport::No;
+#endif
+  return MpiGpuSupport::Unknown;
+}
+
 // Communication plan for one entity type. Index lists are local entity ids.
 //   send side: for neighbor send_ranks[p], entities send_idx[send_off[p] .. send_off[p+1])
 //   recv side: for neighbor recv_ranks[p], entities recv_idx[recv_off[p] .. recv_off[p+1])
@@ -102,6 +127,9 @@ class HaloExchange {
     PORTEX_REQUIRE(recv_off_.size() == recv_ranks_.size() + 1, "recv offsets size");
     PORTEX_REQUIRE(static_cast<std::size_t>(send_off_.back()) == send_idx.size(), "send offsets end");
     PORTEX_REQUIRE(static_cast<std::size_t>(recv_off_.back()) == recv_idx.size(), "recv offsets end");
+    PORTEX_REQUIRE(!(gpu_aware_ && dev_->is_gpu() && mpi_gpu_support() == MpiGpuSupport::No),
+                   "GPU aware MPI was requested (PORTEX_GPU_AWARE_MPI or the gpu_aware flag), but this MPI "
+                   "library reports no support for device buffers; unset it to stage through host memory");
     send_idx_ = upload(send_idx);
     recv_idx_ = upload(recv_idx);
     // Pinned staging buffers only make sense with a real GPU backend.
