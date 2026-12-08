@@ -33,5 +33,24 @@ if(PORTEX_ENABLE_MOAB)
     add_test(NAME example_moab_gpu_query COMMAND moab_gpu_query
              WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
     set_tests_properties(example_moab_gpu_query PROPERTIES TIMEOUT 120)
+
+    # Device answers vs MOAB's API on real mesh files (MOAB's MeshFiles/
+    # unittest; MOABConfig.cmake sets MOAB_MESH_DIR to it when MOAB was built
+    # with its test meshes). One file per class: 1D; planar, spherical and
+    # MPAS (padded polygons) 2D; tets, hexes, unmerged, mixed, warped and
+    # Hex27 (corner nodes) 3D; partitioned files read whole.
+    set(PORTEX_MOAB_MESH_DIR "${MOAB_MESH_DIR}" CACHE PATH "MOAB test mesh directory for --verify tests (optional)")
+    if(PORTEX_MOAB_MESH_DIR AND IS_DIRECTORY "${PORTEX_MOAB_MESH_DIR}")
+      foreach(f IN ITEMS circle_10.vtk 4k-tri-plane.vtk 3k-tri-sphere.vtk sphere_quads_20.vtk torus_tris_12.vtk
+                         mpas.h5m wholeOcn.h5m mpas_p8.h5m globalmpas_deltri.h5m atm.h5m BedCrop2.h5m
+                         surfrandomtris-4part.h5m 64bricks_12ktet.h5m 64bricks_512hex_256part.h5m tet_brick.vtk
+                         16_unmerged_hex.h5m hexes_mixed.vtk hex01.vtk spectral.h5m mbtest1.g)
+        if(EXISTS "${PORTEX_MOAB_MESH_DIR}/${f}")
+          add_test(NAME moab_verify_${f} COMMAND moab_gpu_query --verify "${PORTEX_MOAB_MESH_DIR}/${f}" verify_${f}.h5m
+                   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+          set_tests_properties(moab_verify_${f} PROPERTIES TIMEOUT 300)
+        endif()
+      endforeach()
+    endif()
   endif()
 endif()
