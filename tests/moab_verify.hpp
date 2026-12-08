@@ -32,7 +32,7 @@ namespace moab_verify {
 struct Report {
   long long coords = 0, gids = 0, neighbors = 0, valence = 0, centroids = 0, box = 0, nearest = 0;
   long long checked_elems = 0, checked_verts = 0, checked_probes = 0;
-  double max_centroid_err = 0;  // relative to the bounding box diagonal
+  double max_centroid_err = 0;  // relative to max(box diagonal, max |coordinate|)
   long long mismatches() const { return coords + gids + neighbors + valence + centroids + box + nearest; }
   bool ok() const { return mismatches() == 0; }
   void print(std::FILE* f = stdout) const {
@@ -55,7 +55,7 @@ inline std::vector<moab::EntityHandle> facet_neighbors(moab::Interface& mb, moab
 // b.mesh must have host copies of coordinates, global ids and e2e (synced).
 // centroid: ne x 3 host matrix; valence: nv host values; probes: nq x 3 host
 // matrix; nearest: nq host indices into b.verts. centroid_rtol is relative to
-// the bounding box diagonal (the centroid sum order differs from MOAB's).
+// max(box diagonal, max |coordinate|) (the summation order differs from MOAB's).
 template <class Real, class Index, class L, class CentroidView, class ValenceView, class ProbeView, class NearView>
 Report compare(moab::Interface& mb, int dim, portex::moab_bridge::Binding<Real, Index, L>& b, const CentroidView& centroid,
                const ValenceView& valence, const portex::algo::Box<Real>& box, const ProbeView& probes, const NearView& nearest,
@@ -93,7 +93,11 @@ Report compare(moab::Interface& mb, int dim, portex::moab_bridge::Binding<Real, 
   for (int d = 0; d < 3; ++d) r.box += (blo[d] != lo[d]) + (bhi[d] != hi[d]);
   const double diag = std::sqrt((hi[0] - lo[0]) * (hi[0] - lo[0]) + (hi[1] - lo[1]) * (hi[1] - lo[1]) +
                                 (hi[2] - lo[2]) * (hi[2] - lo[2]));
-  const double scale = diag > 0 ? diag : 1.0;
+  // The centroid round-off bound is ~ k u max|x|, so normalise by the larger
+  // of the box diagonal and the largest coordinate magnitude.
+  double maxabs = 0;
+  for (double c : xyz) maxabs = std::max(maxabs, std::fabs(c));
+  const double scale = std::max(diag, maxabs) > 0 ? std::max(diag, maxabs) : 1.0;
 
   moab::MeshTopoUtil mtu(&mb);
   const auto eo = m.e2e_offsets().host_view();
