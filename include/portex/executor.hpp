@@ -268,6 +268,16 @@ inline int gpu_device_count() noexcept {
 #endif
 }
 
+// PCI bus id of visible device `device_id` ("" without a GPU backend).
+inline std::string gpu_pci_bus_id(int device_id) {
+#if PORTEX_HAS_GPU
+  return gpu::pci_bus_id(device_id);
+#else
+  (void)device_id;
+  return std::string();
+#endif
+}
+
 inline std::shared_ptr<Executor> make_gpu_executor(int device_id = 0) {
 #if PORTEX_HAS_GPU
   return std::make_shared<DeviceExecutor>(device_id);

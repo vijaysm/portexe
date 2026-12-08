@@ -12,6 +12,7 @@
 
 #include <cstdio>
 #include <sstream>
+#include <string>
 
 #include "error.hpp"
 
@@ -46,6 +47,15 @@ inline int device_count() noexcept {
     return 0;
   }
   return n;
+}
+
+// PCI bus id of a visible device, e.g. "0000:CA:00.0". Identifies the
+// physical GPU when a launcher renumbers the visible devices per rank.
+inline std::string pci_bus_id(int device) {
+  char buf[64] = {0};
+  check(PORTEX_GPU_API(DeviceGetPCIBusId)(buf, static_cast<int>(sizeof buf), device), "DeviceGetPCIBusId", __FILE__,
+        __LINE__);
+  return std::string(buf);
 }
 
 inline error_t host_alloc_pinned(void** p, std::size_t bytes) {

@@ -33,6 +33,50 @@ void test_plan_consistency() {
   }
 }
 
+// Device binding: every rank follows device = node local rank mod visible
+// GPUs; where every rank of a node sees at least as many GPUs as the node has
+// ranks, the ranks must sit on distinct physical GPUs (PCI bus ids). Rank 0
+// prints the table (the multi GPU evidence on real nodes).
+void test_device_binding() {
+  auto dev = mpi::make_rank_device_executor(MPI_COMM_WORLD);
+  const auto bs = mpi::gather_device_bindings(MPI_COMM_WORLD, *dev);
+  std::map<std::string, std::pair<int, int>> distinct;
+  const std::string err = mpi::check_device_bindings(bs, &distinct);
+  if (g_rank == 0) {
+    for (const auto& b : bs)
+      std::printf("  binding: rank %d node %s local %d/%d visible %d device %d pci %s\n", b.rank, b.node.c_str(),
+                  b.local_rank, b.local_size, b.visible, b.device, b.pci.empty() ? "-" : b.pci.c_str());
+    for (const auto& kv : distinct)
+      std::printf("  binding: node %s: %d rank(s) on %d distinct GPU(s)\n", kv.first.c_str(), kv.second.first,
+                  kv.second.second);
+    if (!err.empty()) std::printf("  binding errors: %s\n", err.c_str());
+  }
+  PT_CHECK(err.empty());
+  bool all_see_enough = true;
+  for (const auto& b : bs)
+    if (b.node == bs[static_cast<std::size_t>(g_rank)].node) all_see_enough = all_see_enough && b.visible >= b.local_size;
+  if (all_see_enough) PT_CHECK(distinct[bs[static_cast<std::size_t>(g_rank)].node].second == bs[static_cast<std::size_t>(g_rank)].local_size);
+}
+
+// The binding check itself, on synthetic 4 GPU nodes.
+void test_binding_check_synthetic() {
+  auto table = [](const int dev[4], const char* const pci[4], int visible) {
+    std::vector<mpi::DeviceBinding> bs(4);
+    for (int r = 0; r < 4; ++r) bs[static_cast<std::size_t>(r)] = {"n0", r, r, 4, visible, dev[r], pci[r]};
+    return bs;
+  };
+  const char* const four[4] = {"0000:03:00.0", "0000:41:00.0", "0000:82:00.0", "0000:C1:00.0"};
+  const char* const same[4] = {"0000:03:00.0", "0000:03:00.0", "0000:03:00.0", "0000:03:00.0"};
+  const int good[4] = {0, 1, 2, 3}, bad[4] = {0, 1, 1, 3}, one[4] = {0, 0, 0, 0};
+  std::map<std::string, std::pair<int, int>> d;
+  PT_CHECK(mpi::check_device_bindings(table(good, four, 4), &d).empty() && d["n0"].first == 4 && d["n0"].second == 4);
+  PT_CHECK(!mpi::check_device_bindings(table(bad, four, 4), &d).empty());
+  // --gpus-per-task=1: each rank sees one GPU (device 0), distinct hardware.
+  PT_CHECK(mpi::check_device_bindings(table(one, four, 1), &d).empty() && d["n0"].second == 4);
+  // Four ranks on one GPU: rule holds, one distinct GPU.
+  PT_CHECK(mpi::check_device_bindings(table(one, same, 1), &d).empty() && d["n0"].second == 1);
+}
+
 // Invalid input on a single rank must throw on every rank (not leave the
 // others waiting in a collective): a duplicated owned global id on rank 0,
 // then an out of range owner on the last rank.
@@ -221,6 +265,8 @@ int main(int argc, char** argv) {
                 s == mpi::MpiGpuSupport::Yes ? "yes" : (s == mpi::MpiGpuSupport::No ? "no" : "unknown"));
     ptest::exec_pairs(true);
   }
+  ptest::run("device binding (node local rank mod visible GPUs)", test_device_binding);
+  ptest::run("binding check on synthetic 4 GPU nodes", test_binding_check_synthetic);
   ptest::run("halo plan consistency", test_plan_consistency);
   ptest::run("invalid plan input throws on every rank", test_invalid_plan_input);
   ptest::run("GPU aware request refused when MPI lacks device support", test_gpu_aware_guard);

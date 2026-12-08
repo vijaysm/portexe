@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <string>
@@ -75,6 +76,77 @@ inline std::shared_ptr<Executor> make_rank_device_executor(MPI_Comm comm) {
   const int ndev = gpu_device_count();
   if (ndev == 0) return make_host_executor();
   return make_gpu_executor(node_info(comm).local_rank % ndev);
+}
+
+// Where each rank's device executor landed. gather_device_bindings is
+// collective and returns every rank's entry on every rank (rank order).
+struct DeviceBinding {
+  std::string node;  // MPI_Get_processor_name
+  int rank = 0, local_rank = 0, local_size = 1;
+  int visible = 0;  // GPUs visible to the rank
+  int device = -1;  // device id used (-1: host executor)
+  std::string pci;  // PCI bus id of that device ("" on the host)
+};
+
+inline std::vector<DeviceBinding> gather_device_bindings(MPI_Comm comm, const Executor& dev) {
+  constexpr int W = 128;  // fixed width text fields
+  int rank = 0, size = 1;
+  PORTEX_MPI_CHECK(MPI_Comm_rank(comm, &rank));
+  PORTEX_MPI_CHECK(MPI_Comm_size(comm, &size));
+  const NodeInfo ni = node_info(comm);
+  char name[MPI_MAX_PROCESSOR_NAME] = {0};
+  int len = 0;
+  PORTEX_MPI_CHECK(MPI_Get_processor_name(name, &len));
+  const int device = dev.is_gpu() ? dev.device_id() : -1;
+  const std::string pci = device >= 0 ? gpu_pci_bus_id(device) : std::string();
+  int ints[5] = {rank, ni.local_rank, ni.local_size, gpu_device_count(), device};
+  char text[2 * W] = {0};
+  std::snprintf(text, W, "%s", name);
+  std::snprintf(text + W, W, "%s", pci.c_str());
+  std::vector<int> all_ints(static_cast<std::size_t>(5 * size));
+  std::vector<char> all_text(static_cast<std::size_t>(2 * W * size));
+  PORTEX_MPI_CHECK(MPI_Allgather(ints, 5, MPI_INT, all_ints.data(), 5, MPI_INT, comm));
+  PORTEX_MPI_CHECK(MPI_Allgather(text, 2 * W, MPI_CHAR, all_text.data(), 2 * W, MPI_CHAR, comm));
+  std::vector<DeviceBinding> out(static_cast<std::size_t>(size));
+  for (int r = 0; r < size; ++r) {
+    const auto k = static_cast<std::size_t>(r);
+    auto& b = out[k];
+    b.rank = all_ints[5 * k];
+    b.local_rank = all_ints[5 * k + 1];
+    b.local_size = all_ints[5 * k + 2];
+    b.visible = all_ints[5 * k + 3];
+    b.device = all_ints[5 * k + 4];
+    b.node = std::string(&all_text[2 * W * k]);
+    b.pci = std::string(&all_text[2 * W * k + W]);
+  }
+  return out;
+}
+
+// Checks make_rank_device_executor's rule on every rank (device = node local
+// rank mod visible GPUs, host executor when none is visible) and counts the
+// distinct physical GPUs (PCI bus ids) per node. Returns "" when the rule
+// holds, otherwise a description. distinct_per_node: node -> {ranks, GPUs}.
+inline std::string check_device_bindings(const std::vector<DeviceBinding>& bs,
+                                         std::map<std::string, std::pair<int, int>>* distinct_per_node = nullptr) {
+  std::string err;
+  std::map<std::string, std::map<std::string, int>> per_node;
+  for (const auto& b : bs) {
+    const int expect = b.visible > 0 ? b.local_rank % b.visible : -1;
+    if (b.device != expect)
+      err += "rank " + std::to_string(b.rank) + " on " + b.node + ": device " + std::to_string(b.device) +
+             ", expected " + std::to_string(expect) + "; ";
+    ++per_node[b.node][b.pci];
+  }
+  if (distinct_per_node) {
+    distinct_per_node->clear();
+    for (const auto& kv : per_node) {
+      int ranks = 0;
+      for (const auto& g : kv.second) ranks += g.second;
+      const int gpus = static_cast<int>(kv.second.size()) - (kv.second.count("") ? 1 : 0);
+      (*distinct_per_node)[kv.first] = {ranks, gpus};
+    }
+  }
+  return err;
 }
 
 inline bool gpu_aware_from_env() {
