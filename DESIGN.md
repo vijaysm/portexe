@@ -124,12 +124,23 @@ repeatability.
   Built on the device in two passes over the vertex to element lists (count,
   host prefix sum, fill), no atomics, deterministic order.
 * **Measures**: polygon area as the norm of the fan vector area (exact for
-  planar polygons), tet volume by triple product, hex volume as six tets
-  around the 0 to 6 diagonal (VTK/MOAB node order).
+  planar polygons; for a warped polygon it is the projected area, which is
+  below MOAB `mbsize`'s sum of triangle areas around the vertex mean at
+  second order in the warping, about 1e-3 relative on coarse sphere meshes),
+  tet volume by triple product, hex volume as the volume of the trilinear map
+  (integral of det J by 2x2x2 Gauss, exact since det J has degree <= 2 per
+  reference coordinate). Any split of a hex into tets is exact only for
+  planar faces: on `hex01.vtk` and the corner hexes of `spectral.h5m` the
+  five tet (mbsize) and six tet splits are off by up to 13%.
+* **MOAB import**: corner nodes only (Hex27 becomes Hex8); MPAS padded
+  polygons (`ABCDEFFF`) lose the repeated nodes with MOAB's own rule (drop
+  the last node while it equals the previous and more than three remain);
+  `MBPOLYHEDRON` throws (its connectivity is faces).
 * **Bounding box** via `transform_reduce` with a box union operation;
   **nearest vertex** by brute force per query point (O(nq * nv); adequate for
   probes, use a spatial tree for many queries).
-* `tests/test_moab.cpp` checks each against MOAB's own answers
+* `tests/moab_verify.hpp` (used by `test_moab` and
+  `moab_gpu_query --verify`) checks each against MOAB's own answers
   (`MeshTopoUtil::get_average_position`, vertex to element adjacencies,
   facet adjacencies through created edges/faces, MOAB coordinates).
 
@@ -142,12 +153,19 @@ repeatability.
 * **Halo plan** (`HaloExchange::from_owners`): ghosts are grouped by owner;
   requested global ids go to owners with `MPI_Alltoall` (counts) and
   `MPI_Alltoallv` (ids); owners map ids to local indices. Matching order is
-  the order of the request, so no sorting assumptions are needed.
+  the order of the request, so no sorting assumptions are needed. Owned
+  global ids must be unique per rank. Invalid owners, duplicate owned ids
+  and ids requested from a non owner are agreed on with an `MPI_Allreduce`
+  and throw on every rank (`mpi::collective_require`), so one bad rank
+  cannot leave the others blocked in the next collective.
 * **Exchange** (`exchange(DualMatrix)` in either layout, or a flat `DualArray`
   with `ncomp`): pack kernel into a device buffer, stream sync, then either
   pass device pointers to MPI (GPU aware, opt in through
   `PORTEX_GPU_AWARE_MPI=1`) or stage through pinned host buffers, then an
-  unpack kernel. Messages are `MPI_BYTE` and limited to `INT_MAX` bytes each.
+  unpack kernel. A GPU aware request throws when the library reports no
+  device buffer support (`mpi::mpi_gpu_support()`: MPICH >= 4
+  `MPIX_GPU_query_support`, Open MPI `MPIX_Query_{cuda,rocm}_support`);
+  with no such query the user's choice is trusted. Messages are `MPI_BYTE` and limited to `INT_MAX` bytes each.
 
 ## 7. Known limits and next steps (in priority order)
 

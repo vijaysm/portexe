@@ -68,10 +68,19 @@ portex::moab_bridge::export_field(mb, b, "my_field"); // back into a MOAB tag
 Device traversal and queries (`mesh/algorithms.hpp`): element to vertex,
 vertex to element and element to element (across edges in 2D, faces in 3D)
 adjacency, valence, centroids, element measure (length, polygon area, tet and
-hex volume), bounding box, nearest vertex to query points, plus
-`transform_reduce` with `Sum`, `Min`, `Max` or any associative operation.
-`examples/moab_gpu_query` runs all of these on any mesh MOAB can read and
-writes the results back as tags.
+hex volume; exact for trilinear hexes with warped faces), bounding box,
+nearest vertex to query points, plus `transform_reduce` with `Sum`, `Min`,
+`Max` or any associative operation. The import drops MPAS style polygon
+padding (repeated last vertex) and refuses polyhedra.
+
+* `examples/moab_gpu_query [--verify] mesh [out]` runs all of these on any
+  mesh MOAB can read and writes the results back as tags; `--verify` checks
+  every answer against MOAB's own API (`tests/moab_verify.hpp`).
+* `mpiexec -n P examples/moab_mpi_halo partitioned.h5m [iters]` reads a
+  partitioned file with MOAB (`READ_PART`, one ghost layer), puts each part on
+  a GPU, iterates a smoothing with halo exchanges, and checks the result
+  against a serial run of the same kernels plus each part against MOAB.
+  Vertices need `GLOBAL_ID` values (MOAB's parallel read needs them too).
 
 ## Build
 
@@ -105,7 +114,14 @@ target_link_libraries(app PRIVATE portex::portex)
 ```
 
 Runtime: `PORTEX_GPU_AWARE_MPI=1` passes device pointers directly to MPI;
-otherwise halos are staged through pinned host memory.
+otherwise halos are staged through pinned host memory. If the MPI library
+reports that it cannot take device buffers (MPICH >= 4, Open MPI), the
+request throws instead of crashing inside MPI.
+
+A static `libMOAB.a` works: its dependencies (`MOAB_PACKAGE_LIBS`) are linked
+after it. When MOABConfig's `MOAB_MESH_DIR` (or `PORTEX_MOAB_MESH_DIR`) is a
+directory of MOAB's test meshes, CTest also runs `moab_gpu_query --verify` on
+20 of them and `moab_mpi_halo` on 6 partitioned ones at 1..N ranks.
 
 ## Repository layout
 
@@ -123,8 +139,8 @@ include/portex/
   mesh/io.hpp                            text (lossless), legacy reader, VTU/PVTU
   mpi.hpp                                device binding, HaloExchange (any layout)
   moab/adapter.hpp                       MOAB import/export of meshes, coordinates, tags
-tests/      core, mesh, MPI halo (1..4 ranks), MOAB comparison, VTU check with VTK
-examples/   mesh_roundtrip, mpi_smoothing, moab_gpu_query
+tests/      core, mesh, MPI halo (1..4 ranks), MOAB comparison (moab_verify.hpp), VTU check
+examples/   mesh_roundtrip, mpi_smoothing, moab_gpu_query, moab_mpi_halo
 scripts/    generate_mesh.py (tri, quad, hexagon tilings; portex text or legacy VTK)
 ```
 
@@ -133,7 +149,8 @@ scaling limits; `REVIEW.md` lists what was wrong with the first prototype.
 
 ## Verification status
 
-Nothing here has run on a GPU yet.
+First GPU runs: 2026-12-08 on an NVIDIA A30 (sm_80), CUDA 13.3, GCC 12.1,
+MPICH 4.1.2, static MOAB 5.6.0 (E3SM GNU environment on ANL CELS GCE).
 
 | Item | Status | Evidence |
 |---|---|---|
@@ -150,7 +167,11 @@ Nothing here has run on a GPU yet.
 | CUDA backend compiles | verified, compile only | Clang 18 as CUDA compiler, sm_70/80/90 through ptxas; binaries pass host/emulated tests |
 | nvcc build | verified, compile + host paths | GitHub Actions: nvcc 12.6.85 with GCC 13.2 compiles every test and example (MOAB example included, OpenMP on, sm_70/80/90); all pass on host and emulated device paths |
 | MOAB CI | verified | GitHub Actions: conda-forge MOAB 5.7.0 + GCC 15.3, 13/13 tests, generate -> `mbconvert` -> device queries -> tags in `.h5m` |
-| CUDA kernels execute correctly | **not verified** | needs a GPU runner: see `docs/gpu-runners.md` |
+| CUDA kernels execute correctly | verified (A30, CUDA 13.3) | ctest 57/57 with pinned+gpu and pageable+gpu pairs; 108 kernel launches in `test_core` confirmed with Nsight Systems |
+| Device mesh vs MOAB on real files | verified (A30) | `moab_gpu_query --verify` on all 79 files of MOAB's `MeshFiles/unittest`: 71 of 71 with elements pass (1D, 2D planar/sphere/torus/MPAS, tets, hexes, mixed, unmerged, warped, Hex27); 7 point clouds and 1 polyhedral file are refused |
+| Measures vs MOAB `mbsize` | verified, with known differences | min/max agree to 5 digits on 63 of 71; the rest are warped polygons (definition, ~1e-3) and warped hexes where `mbsize`'s tet split is wrong (portex matches an independent exact trilinear reference) |
+| MPI with MOAB partitions on the GPU | verified (A30, 1 GPU shared by 1..4 ranks) | `moab_mpi_halo`: 29 partitioned meshes (file partitions, Zoltan RCB and PHG) x 1..4 ranks, 116/116 pass, max difference from serial 4.4e-16 |
+| Multi GPU device binding | **not verified** | node had one GPU; every rank used device 0 |
 | HIP backend | **not verified** | no ROCm toolchain available |
 | CUDA + OpenMP | verified with nvcc | compile + host paths in CI; not checked with Clang as the CUDA compiler (needs LLVM's OpenMP runtime) |
-| GPU aware MPI path | **not verified** | requires a GPU and a CUDA/ROCm aware MPI |
+| GPU aware MPI path | **not verified** | no CUDA aware MPI on the test node; with MPICH ch3 the request is now refused with an error (was SIGSEGV) |
