@@ -379,6 +379,47 @@ void traversal_for_layout() {
   }
 }
 
+// Hexahedra with non-planar faces: the measure is the volume of the
+// trilinear map. Analytic references: lifting nodes 5 and 7 of the unit cube
+// by a gives the saddle top z = 1 + a (u (1 - v) + (1 - u) v), volume
+// 1 + a / 2 (a tet split along a diagonal gives 1 + a / 3); an affine image
+// of the unit cube has volume |det A|.
+template <class L>
+void warped_hex_for_layout() {
+  const double a = 0.5;
+  const double A[3][3] = {{1.3, 0.2, -0.1}, {0.4, 0.9, 0.3}, {-0.2, 0.1, 1.7}};
+  const double detA = A[0][0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1]) -
+                      A[0][1] * (A[1][0] * A[2][2] - A[1][2] * A[2][0]) +
+                      A[0][2] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
+  const double cube[8][3] = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}};
+  for (auto& p : ptest::exec_pairs(false)) {
+    MeshL<L> m(p.host, p.dev);
+    m.allocate(3, 16, 2, 16);
+    for (int i = 0; i < 8; ++i) {
+      const double lift = (i == 5 || i == 7) ? a : 0.0;
+      m.host_view().set_point(i, {cube[i][0], cube[i][1], cube[i][2] + lift});
+      Vec3<double> y{0, 0, 0};
+      for (int r = 0; r < 3; ++r) y[r] = A[r][0] * cube[i][0] + A[r][1] * cube[i][1] + A[r][2] * cube[i][2];
+      m.host_view().set_point(8 + i, y);
+    }
+    for (int e = 0; e < 3; ++e) m.offsets().host_view()[e] = 8 * e;
+    for (int k = 0; k < 16; ++k) m.connectivity().host_view()[k] = k;
+    m.mark_all_host_modified();
+    m.sync_device();
+    DualArray<double> vol(p.host, p.dev, 2);
+    algo::element_measure(m, vol.device_view());
+    vol.modify_device();
+    vol.sync_host();
+    PT_CHECK_NEAR(vol.host_view()[0], 1.0 + 0.5 * a, 1e-14);
+    PT_CHECK_NEAR(vol.host_view()[1], std::fabs(detA), 1e-14);
+  }
+}
+
+void test_warped_hex() {
+  warped_hex_for_layout<LayoutRight>();
+  warped_hex_for_layout<LayoutLeft>();
+}
+
 void test_traversal() {
   traversal_for_layout<LayoutRight>();
   traversal_for_layout<LayoutLeft>();
@@ -412,6 +453,7 @@ int main() {
   ptest::run("load -> device -> sync -> write workflow", test_workflow);
   ptest::run("interleaved coordinates and Vec3 accessors", test_coordinate_layout);
   ptest::run("strip partition generator", test_generator);
+  ptest::run("hex volume is exact for trilinear (warped) hexahedra", test_warped_hex);
   ptest::run("traversal and queries (both layouts): neighbors, valence, measure, bbox, nearest", test_traversal);
   return ptest::finish();
 }

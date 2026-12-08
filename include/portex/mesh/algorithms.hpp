@@ -79,9 +79,15 @@ void translate_coordinates(Mesh<Real, Index, L>& mesh, Vec3<Real> t) {
 
 // Element measure: length (dim 1), area (dim 2, any polygon, as the norm of
 // the vector area of a fan from the first vertex: exact for planar
-// polygons), volume (dim 3: tetrahedra and hexahedra in VTK/MOAB node order;
-// hexes are split into six tetrahedra around the 0-6 diagonal). Other 3D
-// element types are rejected on the host before launching.
+// polygons; for a warped polygon it is the projected area, which MOAB's
+// mbsize, summing triangle areas around the vertex mean, exceeds at second
+// order in the warping), volume (dim 3: tetrahedra and hexahedra in
+// VTK/MOAB node order). The hex volume is that of the trilinear map,
+// the integral of det J over the reference cube; det J has degree <= 2 in
+// each reference coordinate, so the 2 point Gauss rule per direction is
+// exact. (Splitting into tetrahedra is exact only for planar faces; on
+// warped hexes the five and six tet splits are both off by up to ~10%.)
+// Other 3D element types are rejected on the host before launching.
 template <class Real, class Index, class L>
 void element_measure(Mesh<Real, Index, L>& mesh, View<Real> out) {
   PORTEX_REQUIRE(out.size() == mesh.num_elements(), "measure view size");
@@ -111,12 +117,25 @@ void element_measure(Mesh<Real, Index, L>& mesh, View<Real> out) {
       const Real v6 = dot(a, cross(b, c));
       r = (v6 < 0 ? -v6 : v6) / Real(6);
     } else {
-      const int t[6][2] = {{1, 2}, {2, 3}, {3, 7}, {7, 4}, {4, 5}, {5, 1}};  // (0, a, b, 6)
-      const Vec3<Real> d = m.point(m.node(e, 6)) - p0;
-      Real v6 = 0;
-      for (int q = 0; q < 6; ++q)
-        v6 += dot(m.point(m.node(e, t[q][0])) - p0, cross(m.point(m.node(e, t[q][1])) - p0, d));
-      r = (v6 < 0 ? -v6 : v6) / Real(6);
+      // Node j sits at reference corner (bx, by, bz) in {0,1}^3, VTK order.
+      Vec3<Real> x[8];
+      for (int j = 0; j < 8; ++j) x[j] = m.point(m.node(e, j)) - p0;  // shifted: less round off
+      const Real g[2] = {Real(0.21132486540518711775), Real(0.78867513459481288225)};  // (1 -+ 1/sqrt 3) / 2
+      Real v = 0;
+      for (int q = 0; q < 8; ++q) {
+        const Real u = g[q & 1], w = g[(q >> 1) & 1], s = g[q >> 2];
+        Vec3<Real> du{0, 0, 0}, dw{0, 0, 0}, ds{0, 0, 0};
+        for (int j = 0; j < 8; ++j) {
+          const bool bx = j == 1 || j == 2 || j == 5 || j == 6, by = j == 2 || j == 3 || j == 6 || j == 7,
+                     bz = j >= 4;
+          const Real lu = bx ? u : 1 - u, lw = by ? w : 1 - w, ls = bz ? s : 1 - s;
+          du += ((bx ? 1 : -1) * lw * ls) * x[j];
+          dw += (lu * (by ? 1 : -1) * ls) * x[j];
+          ds += (lu * lw * (bz ? 1 : -1)) * x[j];
+        }
+        v += dot(du, cross(dw, ds));
+      }
+      r = (v < 0 ? -v : v) / Real(8);  // equal Gauss weights 1/8 on the unit cube
     }
     out[e] = r;
   });
