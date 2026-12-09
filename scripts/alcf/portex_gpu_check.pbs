@@ -12,7 +12,8 @@
 #   Polaris (2 nodes, 4 x A100 each, cray-mpich, debug queue):
 #     qsub scripts/alcf/portex_gpu_check.pbs
 #   Sophia (DGX A100, 8 GPUs per node, Open MPI in /usr/mpi/gcc):
-#     qsub -q by-node -l select=1 -l place=scatter scripts/alcf/portex_gpu_check.pbs
+#     qsub -q by-node -l select=1 -l place=scatter scripts/alcf/portex_gpu_check.pbs   (8 GPUs)
+#     qsub -q by-gpu -l select=4 -l place=pack scripts/alcf/portex_gpu_check.pbs      (4 GPUs, one node)
 #   Results: summary.txt in the output directory (also printed at the end of the job log).
 #
 # The machine is detected from the hostname (polaris / sophia). Optional
@@ -99,7 +100,16 @@ case $SYSTEM in
     ;;
   *) HOSTCXX=${CXX:-g++} ;;
 esac
-G=$(nvidia-smi -L 2> /dev/null | wc -l)
+# GPUs this job owns: a shared node (Sophia by-gpu) may restrict the job with
+# CUDA_VISIBLE_DEVICES, which nvidia-smi ignores, so prefer that list.
+JOB_GPUS=${CUDA_VISIBLE_DEVICES:-}
+if [ -n "$JOB_GPUS" ]; then
+  G=$(echo "$JOB_GPUS" | tr ',' '\n' | grep -c .)
+else
+  G=$(nvidia-smi -L 2> /dev/null | wc -l)
+  JOB_GPUS=$(seq -s, 0 $((G - 1)))
+fi
+JOB_GPUS_LIST=${JOB_GPUS//,/ }
 [ "$G" -ge 1 ] || G=1
 {
   echo "== environment ($SYSTEM)"; date; hostname
@@ -108,6 +118,7 @@ G=$(nvidia-smi -L 2> /dev/null | wc -l)
   echo "mpiexec: $(command -v mpiexec) mpirun: $(command -v mpirun)"
   echo "CRAY_MPICH_VERSION=${CRAY_MPICH_VERSION:-} GTL: ${PE_MPICH_GTL_DIR_nvidia80:-} ${PE_MPICH_GTL_LIBS_nvidia80:-}"
   have ompi_info && ompi_info --parsable --all 2> /dev/null | grep -E 'mpi_built_with_cuda_support:value|version:full'
+  echo "job GPUs: ${JOB_GPUS} (CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-unset})"
   nvidia-smi -L; nvidia-smi topo -m
   [ -n "${PBS_NODEFILE:-}" ] && cat "$PBS_NODEFILE"
 } > "$OUT/env.log" 2>&1
@@ -162,13 +173,15 @@ run() {
 }
 
 # One GPU per rank, reverse order on Polaris (local rank 0 runs on NUMA 0,
-# whose GPU is GPU3: Polaris using-gpus page), in order elsewhere.
+# whose GPU is GPU3: Polaris using-gpus page), in order elsewhere; always
+# chosen from the GPUs this job owns.
 WRAP=$OUT/one_gpu_per_rank.sh
 cat > "$WRAP" << EOF
 #!/bin/bash
 lr=\${PMI_LOCAL_RANK:-\${OMPI_COMM_WORLD_LOCAL_RANK:-\${MPI_LOCALRANKID:-0}}}
-if [ "$SYSTEM" = polaris ]; then gpu=\$(($G - 1 - lr % $G)); else gpu=\$((lr % $G)); fi
-export CUDA_VISIBLE_DEVICES=\$gpu
+if [ "$SYSTEM" = polaris ]; then i=\$(($G - 1 - lr % $G)); else i=\$((lr % $G)); fi
+gpus=($JOB_GPUS_LIST)
+export CUDA_VISIBLE_DEVICES=\${gpus[\$i]}
 exec "\$@"
 EOF
 chmod +x "$WRAP"
