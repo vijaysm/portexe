@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -365,6 +366,15 @@ class HaloExchange {
       mpi_recv = hrecv_.data();
     }
 
+#if PORTEX_HAS_GPU
+    // GPU aware MPI resolves device pointers in the calling thread's current
+    // context (Cray GTL: cuMemGetAddressRange), so the buffers' device must be
+    // current until the transfers complete. Without this, a rank on device k
+    // != 0 fails large sends with CUDA_ERROR_NOT_FOUND when all GPUs are
+    // visible (Polaris job 7975445).
+    std::optional<gpu::DeviceGuard> mpi_device;
+    if (!staged() && dev.device_id() >= 0) mpi_device.emplace(dev.device_id());
+#endif
     std::vector<MPI_Request> reqs;
     reqs.reserve(send_ranks_.size() + recv_ranks_.size());
     for (std::size_t p = 0; p < recv_ranks_.size(); ++p) {
