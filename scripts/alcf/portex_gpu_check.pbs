@@ -5,13 +5,14 @@
 #PBS -l walltime=0:45:00
 #PBS -l filesystems=home:eagle
 #PBS -q debug
+#PBS -A MOAB_App
 #PBS -j oe
 # Multi GPU binding and GPU aware MPI check for portex on ALCF machines.
 #
 #   Polaris (2 nodes, 4 x A100 each, cray-mpich, debug queue):
-#     qsub -A <project> scripts/alcf/portex_gpu_check.pbs
+#     qsub scripts/alcf/portex_gpu_check.pbs
 #   Sophia (DGX A100, 8 GPUs per node, Open MPI in /usr/mpi/gcc):
-#     qsub -A <project> -q by-node -l select=1 -l place=scatter scripts/alcf/portex_gpu_check.pbs
+#     qsub -q by-node -l select=1 -l place=scatter scripts/alcf/portex_gpu_check.pbs
 #   Results: summary.txt in the output directory (also printed at the end of the job log).
 #
 # The machine is detected from the hostname (polaris / sophia). Optional
