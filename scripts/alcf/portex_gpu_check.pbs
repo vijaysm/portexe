@@ -79,12 +79,12 @@ case $SYSTEM in
   polaris)
     # Default PrgEnv-nvidia -> PrgEnv-gnu (Polaris compiling page).
     # The cray-mpich GTL is built against one CUDA major (cray-mpich 9.1
-    # needs libcudart.so.13), so load the newest toolkit of that major rather
-    # than the module default. craype-accel-nvidia80 only accepts a module
-    # named cuda or cudatoolkit, so it does not load with
-    # cudatoolkit-standalone; that is harmless, because the GTL link flags
-    # come from cray-mpich and are passed to CMake below. Module output goes
-    # to modules.log so a failed load is visible.
+    # needs libcudart.so.13), so load a toolkit of that major rather than the
+    # module default. Prefer the PE's own cuda/<major>.x (NVHPC), the one
+    # craype-accel-nvidia80 accepts; fall back to cudatoolkit-standalone, with
+    # which craype-accel-nvidia80 does not load (the GTL link flags still come
+    # from cray-mpich and are passed to CMake below). Module output goes to
+    # modules.log so a failed load is visible.
     ML=$OUT/modules.log
     module use /soft/modulefiles >> "$ML" 2>&1
     module swap PrgEnv-nvidia PrgEnv-gnu >> "$ML" 2>&1
@@ -96,8 +96,10 @@ case $SYSTEM in
     echo "GTL $gtl_lib needs CUDA major: ${GTL_CUDA:-unknown}" >> "$ML"
     if ! have nvcc; then
       cuda_mod=""
-      [ -n "$GTL_CUDA" ] && cuda_mod=$(module -t avail cudatoolkit-standalone 2>&1 |
-        grep -E "^cudatoolkit-standalone/$GTL_CUDA\." | sed 's/(default)//' | sort -V | tail -1)
+      for m in cuda cudatoolkit-standalone; do
+        [ -n "$GTL_CUDA" ] && [ -z "$cuda_mod" ] && cuda_mod=$(module -t avail $m 2>&1 |
+          grep -E "^$m/$GTL_CUDA\." | sed 's/(default)//' | sort -V | tail -1)
+      done
       module load ${cuda_mod:-cudatoolkit-standalone} >> "$ML" 2>&1
     fi
     have nvcc || module load nvidia-mixed >> "$ML" 2>&1
