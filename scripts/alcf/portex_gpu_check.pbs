@@ -77,14 +77,32 @@ fi
 have() { command -v "$1" > /dev/null 2>&1; }
 case $SYSTEM in
   polaris)
-    # Default PrgEnv-nvidia -> PrgEnv-gnu (Polaris compiling page);
-    # craype-accel-nvidia80 is loaded by default and provides the GTL.
-    module use /soft/modulefiles > /dev/null 2>&1
-    module swap PrgEnv-nvidia PrgEnv-gnu > /dev/null 2>&1
-    module load craype-accel-nvidia80 > /dev/null 2>&1
-    have nvcc || module load cudatoolkit-standalone > /dev/null 2>&1
-    have nvcc || module load nvidia-mixed > /dev/null 2>&1
-    module load cmake > /dev/null 2>&1 || module load spack-pe-base cmake > /dev/null 2>&1
+    # Default PrgEnv-nvidia -> PrgEnv-gnu (Polaris compiling page).
+    # The cray-mpich GTL is built against one CUDA major (cray-mpich 9.1
+    # needs libcudart.so.13), so load the newest toolkit of that major rather
+    # than the module default. craype-accel-nvidia80 only accepts a module
+    # named cuda or cudatoolkit, so it does not load with
+    # cudatoolkit-standalone; that is harmless, because the GTL link flags
+    # come from cray-mpich and are passed to CMake below. Module output goes
+    # to modules.log so a failed load is visible.
+    ML=$OUT/modules.log
+    module use /soft/modulefiles >> "$ML" 2>&1
+    module swap PrgEnv-nvidia PrgEnv-gnu >> "$ML" 2>&1
+    # The default darshan 3.5.0 needs libmpi_gnu_123.so.12, which cray-mpich
+    # 9.1 does not ship; linked in, it leaves the executables unloadable.
+    module unload darshan >> "$ML" 2>&1
+    gtl_lib=${PE_MPICH_GTL_DIR_nvidia80#-L}/libmpi_gtl_cuda.so
+    GTL_CUDA=$(readelf -d "$gtl_lib" 2> /dev/null | sed -n 's/.*libcudart\.so\.\([0-9]*\).*/\1/p' | head -1)
+    echo "GTL $gtl_lib needs CUDA major: ${GTL_CUDA:-unknown}" >> "$ML"
+    if ! have nvcc; then
+      cuda_mod=""
+      [ -n "$GTL_CUDA" ] && cuda_mod=$(module -t avail cudatoolkit-standalone 2>&1 |
+        grep -E "^cudatoolkit-standalone/$GTL_CUDA\." | sed 's/(default)//' | sort -V | tail -1)
+      module load ${cuda_mod:-cudatoolkit-standalone} >> "$ML" 2>&1
+    fi
+    have nvcc || module load nvidia-mixed >> "$ML" 2>&1
+    module load craype-accel-nvidia80 >> "$ML" 2>&1
+    module load cmake >> "$ML" 2>&1 || module load spack-pe-base cmake >> "$ML" 2>&1
     export CC=cc CXX=CC
     HOSTCXX=CC
     ;;
@@ -124,6 +142,13 @@ JOB_GPUS_LIST=${JOB_GPUS//,/ }
 } > "$OUT/env.log" 2>&1
 note "portex GPU check on $SYSTEM, job $JOB, $(date), output in $OUT"
 note "GPUs per node: $G; $(nvcc --version | tail -1)"
+if [ "$SYSTEM" = polaris ] && [ -n "${GTL_CUDA:-}" ]; then
+  nvcc_major=$(nvcc --version | sed -n 's/.*release \([0-9]*\)\..*/\1/p')
+  if [ "$nvcc_major" != "$GTL_CUDA" ]; then
+    record build FAIL "cray-mpich GTL needs CUDA $GTL_CUDA but nvcc is CUDA ${nvcc_major:-none}; see modules.log"
+    exit 1
+  fi
+fi
 
 # --------------------------------------------------------------- source
 if [ ! -d "$SRC/.git" ]; then git clone -q https://github.com/vijaysm/portexe "$SRC"; fi
