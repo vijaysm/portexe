@@ -262,12 +262,6 @@ bind_step "bind_1n$((2 * G))r_oversub" 1 $((2 * G))
 
 # ------------------------------------------------------ GPU aware (gap 2)
 export MPICH_GPU_SUPPORT_ENABLED=1
-# cray-mpich 9.1.0 with CUDA 13 on Polaris: the GTL's cuMemGetAddressRange
-# lookup fails (CUDA_ERROR_NOT_FOUND) and intra-node device sends abort with
-# "Invalid count" in MPIDI_IPC_CRAY_mpi_isend (job 7975445). Turn off the CUDA
-# IPC path, keeping GPU aware MPI; set PORTEX_GPU_IPC=1 to test IPC again.
-[ "$SYSTEM" = polaris ] && export MPICH_GPU_IPC_ENABLED=${PORTEX_GPU_IPC:-0}
-[ "$SYSTEM" = polaris ] && note "MPICH_GPU_IPC_ENABLED=$MPICH_GPU_IPC_ENABLED"
 aware_halo() {
   local name=$1 nodes=$2 ranks=$3
   local log=$OUT/$name.log
